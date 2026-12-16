@@ -22,7 +22,7 @@ def compute_psnr_db(
 ) -> float:
     """Compute mean batch PSNR (dB) either in Asinh domain or 32-bit linear flux domain."""
     p = pred.float()
-    t = target.float()
+    t = target.float().to(p.device)
     if asinh_scale is not None:
         p = asinh_stretch(p, asinh_scale)
         t = asinh_stretch(t, asinh_scale)

@@ -117,6 +117,7 @@ class AstroModelRunner:
         self.static_tile_size: int | None = None
         self.in_channels: int = 1
         self.psf_prior_channels: int = 0
+        self.cond_dim: int = int(self.spec["cond_dim"])
         self.last_domain_check: DomainCheckResult | None = None
         self.last_psf_field: PSFFieldEstimate | None = None
         self.last_psf_source: str | None = None
@@ -134,6 +135,8 @@ class AstroModelRunner:
             cfg = getattr(model, "config", None)
             self.in_channels = int(getattr(cfg, "in_channels", 1))
             self.psf_prior_channels = int(getattr(cfg, "psf_prior_channels", 0))
+            if self.cond_dim > 0 and hasattr(cfg, "cond_in_dim"):
+                self.cond_dim = int(getattr(cfg, "cond_in_dim"))
             self._torch_wrapper = wrap_for_export(self.task_key, model).to(self._torch_device).eval()
         elif self.backend == "onnx":
             import onnxruntime as ort
@@ -141,11 +144,14 @@ class AstroModelRunner:
             providers = _onnx_providers(device)
             self._ort_session = ort.InferenceSession(str(self.model_path), providers=providers)
             img_name = self.spec["input_names"][0]
+            cond_name = self.spec["input_names"][1] if len(self.spec["input_names"]) > 1 else None
             for inp in self._ort_session.get_inputs():
                 if inp.name == img_name and len(inp.shape) >= 2 and isinstance(inp.shape[1], int):
                     self.in_channels = int(inp.shape[1])
                 elif inp.name == "psf_map" and len(inp.shape) >= 2 and isinstance(inp.shape[1], int):
                     self.psf_prior_channels = int(inp.shape[1])
+                elif cond_name is not None and inp.name == cond_name and len(inp.shape) >= 2 and isinstance(inp.shape[1], int):
+                    self.cond_dim = int(inp.shape[1])
         elif self.backend == "coreml":
             import coremltools as ct
 
@@ -159,6 +165,7 @@ class AstroModelRunner:
             self._mlmodel = ct.models.MLModel(str(self.model_path), compute_units=cu)
             spec_proto = self._mlmodel.get_spec()
             img_name = self.spec["input_names"][0]
+            cond_name = self.spec["input_names"][1] if len(self.spec["input_names"]) > 1 else None
             for inp in spec_proto.description.input:
                 if inp.name == img_name and inp.type.HasField("multiArrayType"):
                     shape = list(inp.type.multiArrayType.shape)
@@ -171,6 +178,10 @@ class AstroModelRunner:
                     shape = list(inp.type.multiArrayType.shape)
                     if len(shape) >= 2 and int(shape[1]) > 0:
                         self.psf_prior_channels = int(shape[1])
+                elif cond_name is not None and inp.name == cond_name and inp.type.HasField("multiArrayType"):
+                    shape = list(inp.type.multiArrayType.shape)
+                    if len(shape) >= 2 and int(shape[1]) > 0:
+                        self.cond_dim = int(shape[1])
 
     def resolve_tiling(
         self,
@@ -219,11 +230,15 @@ class AstroModelRunner:
         tile_f32 = np.ascontiguousarray(tile, dtype=np.float32)
         input_names = list(self.spec["input_names"])
         output_name = self.spec["output_names"][0]
-        cond_dim = int(self.spec["cond_dim"])
+        cond_dim = int(self.cond_dim)
 
         cond_arr: np.ndarray | None = None
         if cond_dim > 0:
             vals = list(self.spec["default_cond"]) if cond is None else [float(v) for v in cond]
+            if self.task == "denoise" and cond_dim == 3 and len(vals) == 2:
+                vals.append(0.0)
+            elif self.task == "denoise" and cond_dim == 2 and len(vals) == 3:
+                vals = vals[:2]
             if len(vals) != cond_dim:
                 raise ValueError(f"Task {self.task!r} requires {cond_dim} conditioning values, got {len(vals)}")
             cond_arr = np.repeat(np.array([vals], dtype=np.float32), tile_f32.shape[0], axis=0)
@@ -334,11 +349,15 @@ class AstroModelRunner:
         self.last_guardrails = ()
         guardrails: list[str] = []
         eff_cond = None
-        if self.spec["cond_dim"]:
-            vals = self.spec["default_cond"] if cond is None else cond
+        if self.cond_dim:
+            vals = list(self.spec["default_cond"]) if cond is None else [float(v) for v in cond]
+            if self.task == "denoise" and self.cond_dim == 3 and len(vals) == 2:
+                vals.append(0.0)
+            elif self.task == "denoise" and self.cond_dim == 2 and len(vals) == 3:
+                vals = vals[:2]
             eff_cond = tuple(float(v) for v in vals)
-            if len(eff_cond) != self.spec["cond_dim"]:
-                raise ValueError(f"Task {self.task!r} requires {self.spec['cond_dim']} conditioning values")
+            if len(eff_cond) != self.cond_dim:
+                raise ValueError(f"Task {self.task!r} requires {self.cond_dim} conditioning values")
 
         work_chw = filled
         norm_params = None
@@ -686,6 +705,7 @@ class AstroPipeline:
         *,
         strength: float = 1.0,
         detail_preserve: float = 0.65,
+        structured_denoise: float = 0.0,
         output_path: str | Path | None = None,
         tile_size: int | None = None,
         overlap: int | None = None,
@@ -702,9 +722,14 @@ class AstroPipeline:
         """
         arr, template = self._unpack_input(image_or_path)
         runner = self.get_runner("denoise")
+        cond_tuple: tuple[float, ...] = (
+            (strength, detail_preserve, structured_denoise)
+            if runner.cond_dim >= 3
+            else (strength, detail_preserve)
+        )
         out_arr = runner.run_array(
             arr,
-            cond=(strength, detail_preserve),
+            cond=cond_tuple,
             tile_size=tile_size,
             overlap=overlap,
             guard_margin=guard_margin,

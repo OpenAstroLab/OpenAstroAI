@@ -114,6 +114,167 @@ class FiLMNAFBlock(nn.Module):
         return y + h2 * self.gamma
 
 
+class StructuredNoiseAdapter(nn.Module):
+    """Lightweight dedicated U-Net adapter for CMOS banding, walking noise, and low-freq mottle.
+
+    Consumes ``[y_in, y_base]`` (the raw Asinh input and frozen v2.1 denoised estimate) so
+    white shot/read noise is already removed before directional banding & mottle estimation.
+    Uses ``LayerNorm2d + SimpleGate`` NAF blocks for clean gradient flow in bf16/FP16.
+    Its output is strictly multiplied by ``s_struct = clamp(cond[:, 2], 0, 1)``, guaranteeing
+    bit-exact ``0.0`` perturbation in standard scientific mode (``s_struct == 0``).
+    """
+
+    def __init__(self, in_channels: int = 1, width: int = 32) -> None:
+        super().__init__()
+        if width % 4 != 0:
+            raise ValueError(f"StructuredNoiseAdapter width must be divisible by 4, got {width}")
+        self.unshuffle = nn.PixelUnshuffle(2)
+        self.shuffle = nn.PixelShuffle(2)
+        self.intro = nn.Conv2d(in_channels * 2 * 4, width, kernel_size=3, padding=1, bias=True)
+
+        def _naf(c: int) -> nn.Sequential:
+            return nn.Sequential(
+                LayerNorm2d(c),
+                nn.Conv2d(c, c * 2, kernel_size=1, bias=True),
+                nn.Conv2d(c * 2, c * 2, kernel_size=3, padding=1, groups=c * 2, bias=True),
+                SimpleGate(),
+                nn.Conv2d(c, c, kernel_size=1, bias=True),
+            )
+
+        # 3-stage NAF encoder (1/2 -> 1/4 -> 1/8 -> 1/16)
+        self.enc0 = nn.ModuleList([_naf(width), _naf(width)])
+        self.down0 = nn.Conv2d(width, width * 2, kernel_size=2, stride=2, bias=True)
+        self.enc1 = nn.ModuleList([_naf(width * 2), _naf(width * 2)])
+        self.down1 = nn.Conv2d(width * 2, width * 4, kernel_size=2, stride=2, bias=True)
+        self.enc2 = nn.ModuleList([_naf(width * 4), _naf(width * 4)])
+        self.down2 = nn.Conv2d(width * 4, width * 4, kernel_size=2, stride=2, bias=True)
+
+        # Bottleneck (1/16 scale): directional row/col banding (240px span) + walking + sigma=5 mottle
+        bc = width * 4
+        q = bc // 4
+        self.mid_norm = LayerNorm2d(bc)
+        self.b_row = nn.Sequential(
+            nn.AvgPool2d(kernel_size=(1, 15), stride=1, padding=(0, 7), count_include_pad=False),
+            nn.Conv2d(bc, q, kernel_size=1, bias=True),
+        )
+        self.b_col = nn.Sequential(
+            nn.AvgPool2d(kernel_size=(15, 1), stride=1, padding=(7, 0), count_include_pad=False),
+            nn.Conv2d(bc, q, kernel_size=1, bias=True),
+        )
+        self.b_walk = nn.Sequential(
+            nn.Conv2d(bc, q, kernel_size=1, bias=True),
+            nn.Conv2d(q, q, kernel_size=3, padding=2, dilation=2, groups=q, bias=True),
+        )
+        self.b_mottle = nn.Sequential(
+            nn.AvgPool2d(kernel_size=9, stride=1, padding=4, count_include_pad=False),
+            nn.Conv2d(bc, q, kernel_size=1, bias=True),
+        )
+        self.mid_gate = nn.Conv2d(bc, bc * 2, kernel_size=1, bias=True)
+        self.sg = SimpleGate()
+        self.mid_proj = nn.Conv2d(bc, bc, kernel_size=1, bias=True)
+        self.mid_blks = nn.ModuleList([_naf(bc), _naf(bc)])
+
+        # Full-res directional row/col banding tap at 1/2 scale (62px span) for crisp 1px CMOS banding lines
+        self.hi_norm = LayerNorm2d(width)
+        self.hi_row = nn.Sequential(
+            nn.AvgPool2d(kernel_size=(1, 31), stride=1, padding=(0, 15), count_include_pad=False),
+            nn.Conv2d(width, width, kernel_size=1, bias=True),
+        )
+        self.hi_col = nn.Sequential(
+            nn.AvgPool2d(kernel_size=(31, 1), stride=1, padding=(15, 0), count_include_pad=False),
+            nn.Conv2d(width, width, kernel_size=1, bias=True),
+        )
+
+        # NAF decoder
+        self.up2 = nn.Sequential(nn.Conv2d(bc, bc * 4, 1, bias=False), nn.PixelShuffle(2))
+        self.dec2 = nn.ModuleList([_naf(bc), _naf(bc)])
+        self.up1 = nn.Sequential(nn.Conv2d(bc, width * 2 * 4, 1, bias=False), nn.PixelShuffle(2))
+        self.dec1 = nn.ModuleList([_naf(width * 2), _naf(width * 2)])
+        self.up0 = nn.Sequential(nn.Conv2d(width * 2, width * 4, 1, bias=False), nn.PixelShuffle(2))
+        self.dec0 = nn.ModuleList([_naf(width), _naf(width)])
+
+        self.ending = nn.Conv2d(width, in_channels * 4, kernel_size=3, padding=1, bias=True)
+        nn.init.zeros_(self.ending.weight)
+        nn.init.zeros_(self.ending.bias)
+
+    def forward(self, y_pad: torch.Tensor, y_base_pad: torch.Tensor) -> torch.Tensor:
+        inp = torch.cat([y_pad, y_base_pad], dim=1)
+        x = self.intro(self.unshuffle(inp))
+        for b in self.enc0:
+            x = x + b(x)
+        e0 = x
+        x = self.down0(e0)
+        for b in self.enc1:
+            x = x + b(x)
+        e1 = x
+        x = self.down1(e1)
+        for b in self.enc2:
+            x = x + b(x)
+        e2 = x
+        m = self.down2(e2)
+
+        mh = self.mid_norm(m)
+        mcat = torch.cat([self.b_row(mh), self.b_col(mh), self.b_walk(mh), self.b_mottle(mh)], dim=1)
+        m = m + self.mid_proj(self.sg(self.mid_gate(mcat)))
+        for b in self.mid_blks:
+            m = m + b(m)
+
+        x = self.up2(m) + e2
+        for b in self.dec2:
+            x = x + b(x)
+        x = self.up1(x) + e1
+        for b in self.dec1:
+            x = x + b(x)
+        e0n = self.hi_norm(e0)
+        x = self.up0(x) + e0 + self.hi_row(e0n) + self.hi_col(e0n)
+        for b in self.dec0:
+            x = x + b(x)
+        return self.shuffle(self.ending(x))
+
+
+class StructuredNoiseBridge(nn.Module):
+    """Directional & low-frequency bottleneck bridge for CMOS banding, walking noise, and mottle.
+
+    Gated directly by the 3rd conditioning control ``s_struct = clamp(cond[:, 2], 0, 1)``, so
+    standard scientific linear denoising (``s_struct == 0``) adds exactly zero perturbation.
+    Final projection is zero-initialized for exact Step-0 warm-start equivalence with v2.1 weights.
+    """
+
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        if channels % 4 != 0:
+            raise ValueError(f"StructuredNoiseBridge requires channels divisible by 4, got {channels}")
+        q = channels // 4
+        self.norm = LayerNorm2d(channels)
+        self.b_row = nn.Sequential(
+            nn.AvgPool2d(kernel_size=(1, 15), stride=1, padding=(0, 7), count_include_pad=False),
+            nn.Conv2d(channels, q, kernel_size=1, bias=True),
+        )
+        self.b_col = nn.Sequential(
+            nn.AvgPool2d(kernel_size=(15, 1), stride=1, padding=(7, 0), count_include_pad=False),
+            nn.Conv2d(channels, q, kernel_size=1, bias=True),
+        )
+        self.b_walk = nn.Sequential(
+            nn.Conv2d(channels, q, kernel_size=1, bias=True),
+            nn.Conv2d(q, q, kernel_size=3, padding=2, dilation=2, groups=q, bias=True),
+        )
+        self.b_mottle = nn.Sequential(
+            nn.AvgPool2d(kernel_size=9, stride=1, padding=4, count_include_pad=False),
+            nn.Conv2d(channels, q, kernel_size=1, bias=True),
+        )
+        self.gate_in = nn.Conv2d(channels, channels * 2, kernel_size=1, bias=True)
+        self.sg = SimpleGate()
+        self.fuse = nn.Conv2d(channels, channels, kernel_size=1, bias=True)
+        nn.init.zeros_(self.fuse.weight)
+        nn.init.zeros_(self.fuse.bias)
+
+    def forward(self, x: torch.Tensor, s_struct: torch.Tensor) -> torch.Tensor:
+        h = self.norm(x)
+        cat = torch.cat([self.b_row(h), self.b_col(h), self.b_walk(h), self.b_mottle(h)], dim=1)
+        gated = self.sg(self.gate_in(cat))
+        return x + s_struct.view(-1, 1, 1, 1) * self.fuse(gated)
+
+
 @dataclass(frozen=True)
 class AstroDenoiseConfig:
     """Configuration for :class:`AstroDenoiseNAFNet`."""
@@ -124,11 +285,23 @@ class AstroDenoiseConfig:
     middle_blk_num: int = 6
     dec_blk_nums: tuple[int, ...] = (2, 2, 2)
     cond_dim: int = 64
+    cond_in_dim: int = 2
+    structured_bridge: bool = False
+    structured_adapter: bool = False
     asinh_scale: float = 0.05
     preset: str = "base"
 
     @classmethod
-    def from_preset(cls, preset: str = "base", *, in_channels: int = 1, asinh_scale: float = 0.05) -> "AstroDenoiseConfig":
+    def from_preset(
+        cls,
+        preset: str = "base",
+        *,
+        in_channels: int = 1,
+        asinh_scale: float = 0.05,
+        cond_in_dim: int = 2,
+        structured_bridge: bool = False,
+        structured_adapter: bool = False,
+    ) -> "AstroDenoiseConfig":
         if preset == "base":
             return cls(
                 in_channels=in_channels,
@@ -137,6 +310,9 @@ class AstroDenoiseConfig:
                 middle_blk_num=6,
                 dec_blk_nums=(2, 2, 2),
                 cond_dim=64,
+                cond_in_dim=cond_in_dim,
+                structured_bridge=structured_bridge,
+                structured_adapter=structured_adapter,
                 asinh_scale=asinh_scale,
                 preset="base",
             )
@@ -148,6 +324,9 @@ class AstroDenoiseConfig:
                 middle_blk_num=1,
                 dec_blk_nums=(1, 1, 1),
                 cond_dim=32,
+                cond_in_dim=cond_in_dim,
+                structured_bridge=structured_bridge,
+                structured_adapter=structured_adapter,
                 asinh_scale=asinh_scale,
                 preset="tiny",
             )
@@ -171,12 +350,23 @@ class AstroDenoiseNAFNet(nn.Module):
             raise ValueError("enc_blk_nums and dec_blk_nums must have matching length")
 
         self.asinh_scale = float(cfg.asinh_scale)
+        self.cond_in_dim = int(cfg.cond_in_dim)
+        if self.cond_in_dim not in (2, 3):
+            raise ValueError(f"cond_in_dim must be 2 or 3, got {self.cond_in_dim}")
         self.pad_multiple = 2 ** (len(cfg.enc_blk_nums) + 1)  # PixelUnshuffle(2) + N downsamples
 
+        # When structured_adapter=True, keep cond_mlp strictly 2-input so the base v2.1 U-Net
+        # is bit-for-bit identical at s_struct=0 even after training the adapter!
+        mlp_in = 2 if cfg.structured_adapter else self.cond_in_dim
         self.cond_mlp = nn.Sequential(
-            nn.Linear(2, cfg.cond_dim),
+            nn.Linear(mlp_in, cfg.cond_dim),
             nn.SiLU(),
             nn.Linear(cfg.cond_dim, cfg.cond_dim),
+        )
+        self.structured_adapter: StructuredNoiseAdapter | None = (
+            StructuredNoiseAdapter(cfg.in_channels, width=(16 if cfg.preset == "tiny" else 32))
+            if cfg.structured_adapter
+            else None
         )
 
         self.unshuffle = nn.PixelUnshuffle(2)
@@ -198,6 +388,9 @@ class AstroDenoiseNAFNet(nn.Module):
         self.middle_blks = nn.ModuleList(
             [FiLMNAFBlock(chan, cfg.cond_dim) for _ in range(cfg.middle_blk_num)]
         )
+        self.structured_bridge: StructuredNoiseBridge | None = (
+            StructuredNoiseBridge(chan) if cfg.structured_bridge else None
+        )
 
         for num in cfg.dec_blk_nums:
             self.ups.append(
@@ -212,7 +405,12 @@ class AstroDenoiseNAFNet(nn.Module):
     def count_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters())
 
-    def _run_unet(self, y_in: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+    def _run_unet(
+        self,
+        y_in: torch.Tensor,
+        cond: torch.Tensor,
+        s_struct: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         x = self.intro(self.unshuffle(y_in))
         encs: list[torch.Tensor] = []
 
@@ -224,6 +422,8 @@ class AstroDenoiseNAFNet(nn.Module):
 
         for blk in self.middle_blks:
             x = blk(x, cond)
+        if self.structured_bridge is not None and s_struct is not None:
+            x = self.structured_bridge(x, s_struct)
 
         for dec_blocks, up, enc_skip in zip(self.decoders, self.ups, reversed(encs)):
             x = up(x)
@@ -234,7 +434,7 @@ class AstroDenoiseNAFNet(nn.Module):
         return self.shuffle(self.ending(x))
 
     def forward_tensor(self, x: torch.Tensor, cond_vec: torch.Tensor) -> torch.Tensor:
-        """Trace-friendly forward taking ``x`` ``(B, C, H, W)`` and ``cond_vec`` ``(B, 2)``."""
+        """Trace-friendly forward taking ``x`` ``(B, C, H, W)`` and ``cond_vec`` ``(B, 2|3)``."""
         _, _, h, w = x.shape
         mod = self.pad_multiple
         pad_h = (mod - h % mod) % mod
@@ -251,12 +451,30 @@ class AstroDenoiseNAFNet(nn.Module):
         else:
             y_pad = y_in
 
-        cond_emb = self.cond_mlp(cond_vec)
-        noise_hat = self._run_unet(y_pad, cond_emb)
+        if self.structured_adapter is not None:
+            cond_emb = self.cond_mlp(cond_vec[:, :2])
+            noise_hat = self._run_unet(y_pad, cond_emb, s_struct=None)
+            alpha = torch.clamp(cond_vec[:, 0], 0.0, 1.0).view(-1, 1, 1, 1)
+            s_struct = (
+                torch.clamp(cond_vec[:, 2], 0.0, 1.0).view(-1, 1, 1, 1)
+                if self.cond_in_dim >= 3
+                else torch.zeros_like(alpha)
+            )
+            y_base_pad = y_pad - alpha * noise_hat
+            struct_delta = self.structured_adapter(y_pad, y_base_pad)
+            noise_hat = noise_hat + s_struct * struct_delta
+        else:
+            cond_emb = self.cond_mlp(cond_vec)
+            s_struct_1d = (
+                torch.clamp(cond_vec[:, 2], 0.0, 1.0)
+                if (self.structured_bridge is not None and self.cond_in_dim >= 3)
+                else None
+            )
+            noise_hat = self._run_unet(y_pad, cond_emb, s_struct=s_struct_1d)
+            alpha = torch.clamp(cond_vec[:, 0], 0.0, 1.0).view(-1, 1, 1, 1)
         if pad_h > 0 or pad_w > 0:
             noise_hat = noise_hat[:, :, :h, :w]
 
-        alpha = torch.clamp(cond_vec[:, 0], 0.0, 1.0).view(-1, 1, 1, 1)
         if torch.is_autocast_enabled():
             with torch.amp.autocast(x.device.type, enabled=False):
                 y_out = y_in.float() - alpha.float() * noise_hat.float()
@@ -283,10 +501,15 @@ class AstroDenoiseNAFNet(nn.Module):
         x: torch.Tensor,
         denoise_strength: float | torch.Tensor = 1.0,
         detail_preserve: float | torch.Tensor = 0.5,
+        structured_denoise: float | torch.Tensor = 0.0,
     ) -> torch.Tensor:
-        """Denoise 32-bit linear tensor ``x`` with continuous strength and detail modulation."""
+        """Denoise 32-bit linear tensor ``x`` with continuous strength, detail, and optional structured-noise control."""
         b = x.shape[0]
         a = self._normalize_cond(denoise_strength, b, x.device, x.dtype)
         d = self._normalize_cond(detail_preserve, b, x.device, x.dtype)
-        cond_vec = torch.stack([a, d], dim=1)
+        if self.cond_in_dim >= 3:
+            s = self._normalize_cond(structured_denoise, b, x.device, x.dtype)
+            cond_vec = torch.stack([a, d, s], dim=1)
+        else:
+            cond_vec = torch.stack([a, d], dim=1)
         return self.forward_tensor(x, cond_vec)

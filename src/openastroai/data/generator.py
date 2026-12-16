@@ -11,7 +11,12 @@ import torch
 
 from obscu._common import backend_name, get_array_module, resolve_dtype, to_backend, to_numpy
 
-from openastroai.optics import WaveOpticsPSFConfig, WaveOpticsPSFGenerator, apply_bright_star_halos
+from openastroai.optics import (
+    WaveOpticsPSFConfig,
+    WaveOpticsPSFGenerator,
+    apply_bright_star_halos,
+    apply_long_diffraction_spikes,
+)
 
 from .clean_sources import ScientificPatchBank
 from .galaxies import ObsCUGalaxyBank
@@ -717,6 +722,8 @@ class OnlineAstroPairGenerator:
         p: Mapping[str, Any],
         *,
         sig_rms_override: Any | None = None,
+        v22_structured_noise: bool = False,
+        structured_mask: np.ndarray | None = None,
     ) -> Any:
         xp = self.xp
         dt = self.dt
@@ -763,8 +770,88 @@ class OnlineAstroPairGenerator:
             read_noise = rn_mix * (read_std / rn_std_now)
 
         row_banding = band_std * self.rng.standard_normal((b, h, 1)).astype(dt, copy=False)
+        noisy = noiseless + shot_noise + read_noise + row_banding
 
-        return noiseless + shot_noise + read_noise + row_banding
+        if v22_structured_noise:
+            # v2.2/v3.0 CMOS structured noise: diagonal walking noise, col/row banding, and low-freq mottle
+            s_rng = np.random.default_rng(self._param_seed_counter + 22101)
+            self._param_seed_counter += 1
+            allow = (
+                np.asarray(structured_mask, dtype=bool).reshape(b)
+                if structured_mask is not None
+                else np.ones((b,), dtype=bool)
+            )
+            if bool(np.any(allow)):
+                # 1) Diagonal walking noise (un-dithered sub-frame drift streaks)
+                p_walk = 0.65 if structured_mask is not None else 0.45
+                walk_sel = (allow & (s_rng.uniform(0.0, 1.0, size=(b,)) < p_walk)).astype(np.float32)
+                # 2) Column + extra row fixed-pattern banding
+                p_band = 0.65 if structured_mask is not None else 0.40
+                col_sel = (allow & (s_rng.uniform(0.0, 1.0, size=(b,)) < p_band)).astype(np.float32)
+                # 3) Multi-scale low-frequency sky/chroma mottle (sigma = 2.5..6.5 px)
+                p_mot = 0.75 if structured_mask is not None else 0.50
+                mot_sel = (allow & (s_rng.uniform(0.0, 1.0, size=(b,)) < p_mot)).astype(np.float32)
+                if structured_mask is not None:
+                    # Guarantee every enabled structured frame carries at least one structured artifact
+                    none_hit = allow & ((walk_sel + col_sel + mot_sel) < 0.5)
+                    mot_sel = np.where(none_hit, 1.0, mot_sel).astype(np.float32)
+
+                if float(np.max(walk_sel)) > 0.0:
+                    walk_amp = to_backend(
+                        (walk_sel * s_rng.uniform(0.50, 1.40, size=(b,))).astype(np.float32)[:, None, None],
+                        xp,
+                        dtype=dt,
+                    )
+                    base_w = self.rng.standard_normal((b, h, w)).astype(dt, copy=False)
+                    n_taps = int(s_rng.integers(7, 15))
+                    ang = float(s_rng.uniform(0.0, math.pi))
+                    dy_step = math.sin(ang)
+                    dx_step = math.cos(ang)
+                    streak = xp.zeros_like(base_w)
+                    for k_tap in range(n_taps):
+                        sy_i = int(round(k_tap * dy_step))
+                        sx_i = int(round(k_tap * dx_step))
+                        streak = streak + xp.roll(xp.roll(base_w, sy_i, axis=-2), sx_i, axis=-1)
+                    streak = streak - xp.mean(streak, axis=(-2, -1), keepdims=True)
+                    streak_std = xp.maximum(xp.std(streak, axis=(-2, -1), keepdims=True), dt(1e-12))
+                    noisy = noisy + (streak / streak_std) * (target_noise_std * walk_amp)
+
+                if float(np.max(col_sel)) > 0.0:
+                    col_amp = to_backend(
+                        (col_sel * s_rng.uniform(0.50, 1.40, size=(b,))).astype(np.float32)[:, None, None],
+                        xp,
+                        dtype=dt,
+                    )
+                    col_b = self.rng.standard_normal((b, 1, w)).astype(dt, copy=False)
+                    col_b = col_b - xp.mean(col_b, axis=-1, keepdims=True)
+                    row_b2 = self.rng.standard_normal((b, h, 1)).astype(dt, copy=False)
+                    row_b2 = row_b2 - xp.mean(row_b2, axis=-2, keepdims=True)
+                    fpn = dt(0.7) * col_b + dt(0.7) * row_b2
+                    fpn_std = xp.maximum(xp.std(fpn, axis=(-2, -1), keepdims=True), dt(1e-12))
+                    noisy = noisy + (fpn / fpn_std) * (target_noise_std * col_amp)
+
+                if float(np.max(mot_sel)) > 0.0:
+                    mot_amp = to_backend(
+                        (mot_sel * s_rng.uniform(0.60, 1.60, size=(b,))).astype(np.float32)[:, None, None],
+                        xp,
+                        dtype=dt,
+                    )
+                    sig_mot = to_backend(
+                        s_rng.uniform(2.5, 6.5, size=(b,)).astype(np.float32)[:, None, None],
+                        xp,
+                        dtype=dt,
+                    )
+                    ky = xp.fft.fftfreq(h).astype(dt)[:, None]
+                    kx = xp.fft.rfftfreq(w).astype(dt)[None, :]
+                    k2 = (kx * kx + ky * ky)[None, :, :]
+                    g_filt = xp.exp(-dt(2.0 * math.pi * math.pi) * (sig_mot * sig_mot) * k2)
+                    white_m = self.rng.standard_normal((b, h, w)).astype(dt, copy=False)
+                    mottle = xp.fft.irfft2(xp.fft.rfft2(white_m, axes=(-2, -1)) * g_filt, s=(h, w), axes=(-2, -1)).astype(dt, copy=False)
+                    mottle = mottle - xp.mean(mottle, axis=(-2, -1), keepdims=True)
+                    mot_std = xp.maximum(xp.std(mottle, axis=(-2, -1), keepdims=True), dt(1e-12))
+                    noisy = noisy + (mottle / mot_std) * (target_noise_std * mot_amp)
+
+        return noisy
 
     def generate_batch(
         self,
@@ -774,8 +861,12 @@ class OnlineAstroPairGenerator:
         return_psf: bool = False,
         return_noiseless: bool = False,
         v11_augment: bool = False,
+        v22_augment: bool = False,
+        structured_prob: float | None = None,
     ) -> dict[str, Any]:
         """Generate a batch of ``(clean, degraded)`` PyTorch tensors on GPU (via DLPack) or CPU."""
+        if v22_augment:
+            v11_augment = True
         xp = self.xp
         dt = self.dt
         cfg = self.config
@@ -835,7 +926,17 @@ class OnlineAstroPairGenerator:
         flux_in = xp.sum(clean_2d, axis=(-2, -1), keepdims=True)
         flux_out = xp.sum(noiseless_2d, axis=(-2, -1), keepdims=True)
         noiseless_2d *= flux_in / xp.maximum(flux_out, dt(1e-12))
-        degraded_2d = self._apply_sensor_noise(noiseless_2d, p_xp)
+        struct_mask_np: np.ndarray | None = None
+        if v22_augment and structured_prob is not None:
+            sp_rng = np.random.default_rng(self._param_seed_counter + 22199)
+            self._param_seed_counter += 1
+            struct_mask_np = sp_rng.uniform(0.0, 1.0, size=(batch_size,)) < float(structured_prob)
+        degraded_2d = self._apply_sensor_noise(
+            noiseless_2d,
+            p_xp,
+            v22_structured_noise=v22_augment,
+            structured_mask=struct_mask_np,
+        )
 
         if cfg.channels == 1:
             clean_out = clean_2d[:, None, :, :]
@@ -851,6 +952,8 @@ class OnlineAstroPairGenerator:
             "degraded": _to_torch(degraded_out, xp),
             "params": p_np,
         }
+        if struct_mask_np is not None:
+            result["has_structured"] = torch.from_numpy(struct_mask_np.astype(bool))
         if return_psf:
             result["psf_kernels"] = corner_psfs
         if return_noiseless:
@@ -866,8 +969,11 @@ class OnlineAstroPairGenerator:
         n_stars_override: int | None = None,
         n_galaxies_override: int | None = None,
         v11_augment: bool = False,
+        v22_augment: bool = False,
     ) -> dict[str, Any]:
         """Generate reversible ``(input, starless, stars)`` pairs with ``ObsCU`` galaxy cores."""
+        if v22_augment:
+            v11_augment = True
         xp = self.xp
         dt = self.dt
         cfg = self.config
@@ -917,6 +1023,8 @@ class OnlineAstroPairGenerator:
         )
         is_elevated_ped_np = None
         contrast_xp = None
+        v22_mono_art_delta = None
+        v22_mono_art_sel = np.zeros((batch_size,), dtype=bool)
         if v11_rng is not None and v11_hard_np is not None:
             stars_clean = stars_clean.copy()
             area_scale = (cfg.image_size * cfg.image_size) / (256.0 * 256.0)
@@ -952,6 +1060,70 @@ class OnlineAstroPairGenerator:
             halo_sel_np = v11_hard_np & (v11_rng.uniform(0.0, 1.0, size=(batch_size,)) < 0.30)
             halo_mask_xp = to_backend(halo_sel_np.astype(np.float32)[:, None, None], xp, dtype=dt)
             stars_clean = xp.where(halo_mask_xp > dt(0.5), stars_with_halos, stars_clean)
+
+            v22_mono_art_delta = None
+            v22_mono_art_sel = np.zeros((batch_size,), dtype=bool)
+            if v22_augment:
+                v22_rng = np.random.default_rng(self._param_seed_counter + 22401)
+                self._param_seed_counter += 1
+                # Extra dense globular-cluster fields on 25% of frames
+                glob_sel = v22_rng.uniform(0.0, 1.0, size=(batch_size,)) < 0.25
+                if np.any(glob_sel):
+                    n_glob = max(n_stars, int(round(float(v22_rng.integers(300, 520)) * area_scale)))
+                    glob_stars, _, _ = self._render_stars_layer(
+                        batch_size, n_glob, canvas_cache={}, raw_base=0.50, soft_knee=30.0
+                    )
+                    glob_m = to_backend(glob_sel.astype(np.float32)[:, None, None], xp, dtype=dt)
+                    stars_clean = xp.where(glob_m > dt(0.5), glob_stars, stars_clean)
+                # Explicit bright-star wide reflection rings (r=14..68 px) & long cross/hex spikes (38..115 px)
+                # Using surface_brightness_mode=True so wide rings & long spike tips have realistic visible flux
+                art_sel = v22_rng.uniform(0.0, 1.0, size=(batch_size,)) < 0.45
+                v22_mono_art_sel = art_sel
+                if np.any(art_sel):
+                    super_bright, _, _ = self._render_stars_layer(
+                        batch_size, int(v22_rng.integers(1, 4)), canvas_cache={}, raw_base=6.0, soft_knee=36.0
+                    )
+                    art_m = to_backend(art_sel.astype(np.float32)[:, None, None], xp, dtype=dt)
+                    stars_before_art = stars_clean + super_bright * art_m
+                    r_wide = to_backend(v22_rng.uniform(14.0, 68.0, size=(batch_size,)).astype(np.float32), xp, dtype=dt)
+                    s_wide = to_backend(
+                        (art_sel * v22_rng.uniform(0.03, 0.14, size=(batch_size,))).astype(np.float32), xp, dtype=dt
+                    )
+                    ecc_v22 = (
+                        float(v22_rng.uniform(-6.0, 6.0)),
+                        float(v22_rng.uniform(-6.0, 6.0)),
+                    )
+                    stars_art = apply_bright_star_halos(
+                        stars_before_art,
+                        s_wide,
+                        r_wide,
+                        flux_threshold=2.0,
+                        eccentric_shift_yx=ecc_v22,
+                        secondary_ring_strength=float(v22_rng.uniform(0.25, 0.60)),
+                        surface_brightness_mode=True,
+                        xp=xp,
+                        dtype=cfg.dtype,
+                    )
+                    spike_sel = art_sel & (v22_rng.uniform(0.0, 1.0, size=(batch_size,)) < 0.85)
+                    if np.any(spike_sel):
+                        sp_len = to_backend(v22_rng.uniform(42.0, 115.0, size=(batch_size,)).astype(np.float32), xp, dtype=dt)
+                        sp_str = to_backend(
+                            (spike_sel * v22_rng.uniform(0.10, 0.42, size=(batch_size,))).astype(np.float32), xp, dtype=dt
+                        )
+                        sp_ang = to_backend(v22_rng.uniform(0.0, math.pi, size=(batch_size,)).astype(np.float32), xp, dtype=dt)
+                        stars_art = apply_long_diffraction_spikes(
+                            stars_art,
+                            sp_str,
+                            sp_len,
+                            angle_rad=sp_ang,
+                            n_vanes=(6 if float(v22_rng.uniform(0.0, 1.0)) < 0.25 else 4),
+                            flux_threshold=2.0,
+                            surface_brightness_mode=True,
+                            xp=xp,
+                            dtype=cfg.dtype,
+                        )
+                    v22_mono_art_delta = xp.maximum(stars_art - stars_before_art, dt(0.0))
+                    stars_clean = xp.where(art_m > dt(0.5), stars_art, stars_clean)
 
             # Inject curved spider vanes and RASA/HyperStar curved cable routing on a subset of hard frames
             curved_sel = v11_hard_np & (v11_rng.uniform(0.0, 1.0, size=(batch_size,)) < 0.20)
@@ -1084,12 +1256,70 @@ class OnlineAstroPairGenerator:
             defocus_r = to_backend(tint_rng.uniform(0.0, 0.08, size=(batch_size,)).astype(np.float32), xp, dtype=dt)
             defocus_b = to_backend(tint_rng.uniform(0.0, 0.10, size=(batch_size,)).astype(np.float32), xp, dtype=dt)
             halo_rgb_on = bool(v11_augment and tint_rng.uniform(0.0, 1.0) < 0.25)
+            v22_rgb_art_sel = None
+            v22_rgb_r_wide = None
+            v22_rgb_s_wide = None
+            v22_rgb_ecc = (0.0, 0.0)
+            v22_rgb_sec_ring = 0.0
+            v22_rgb_sp_len = None
+            v22_rgb_sp_str = None
+            v22_rgb_sp_ang = None
+            v22_rgb_sp_vanes = 4
+            if v22_augment:
+                v22_rgb_rng = np.random.default_rng(self._param_seed_counter + 22501)
+                self._param_seed_counter += 1
+                v22_rgb_art_sel = v22_rgb_rng.uniform(0.0, 1.0, size=(batch_size,)) < 0.45
+                if np.any(v22_rgb_art_sel):
+                    super_rgb, _, _ = self._render_rgb_stars_layer(
+                        batch_size, int(v22_rgb_rng.integers(1, 4)), raw_base=6.0, soft_knee=36.0
+                    )
+                    art_m4 = to_backend(v22_rgb_art_sel.astype(np.float32)[:, None, None, None], xp, dtype=dt)
+                    stars_rgb = stars_rgb + super_rgb * art_m4
+                    v22_rgb_r_wide = v22_rgb_rng.uniform(14.0, 68.0, size=(batch_size,)).astype(np.float32)
+                    v22_rgb_s_wide = (v22_rgb_art_sel * v22_rgb_rng.uniform(0.03, 0.14, size=(batch_size,))).astype(np.float32)
+                    v22_rgb_ecc = (float(v22_rgb_rng.uniform(-6.0, 6.0)), float(v22_rgb_rng.uniform(-6.0, 6.0)))
+                    v22_rgb_sec_ring = float(v22_rgb_rng.uniform(0.25, 0.60))
+                    sp_sel_rgb = v22_rgb_art_sel & (v22_rgb_rng.uniform(0.0, 1.0, size=(batch_size,)) < 0.85)
+                    v22_rgb_sp_len = v22_rgb_rng.uniform(42.0, 115.0, size=(batch_size,)).astype(np.float32)
+                    v22_rgb_sp_str = (sp_sel_rgb * v22_rgb_rng.uniform(0.10, 0.42, size=(batch_size,))).astype(np.float32)
+                    v22_rgb_sp_ang = v22_rgb_rng.uniform(0.0, math.pi, size=(batch_size,)).astype(np.float32)
+                    v22_rgb_sp_vanes = 6 if float(v22_rgb_rng.uniform(0.0, 1.0)) < 0.25 else 4
 
-            stars_ch, gal_ch, sl_ch, noisy_ch = [], [], [], []
+            stars_ch, gal_ch, sl_ch, noisy_ch, art_ch = [], [], [], [], []
             for ch in range(3):
                 g_c = ch_gain[:, ch]
-                st_c = self._convolve_spatially_varying(stars_rgb[:, ch] * g_c * transmission, corner_psfs)
-                if halo_rgb_on:
+                st_pre = stars_rgb[:, ch] * g_c * transmission
+                st_pre_base = st_pre
+                if v22_augment and v22_rgb_art_sel is not None and np.any(v22_rgb_art_sel):
+                    # Apply calibrated surface-brightness rings & spikes pre-PSF (matches Mono)
+                    r_ch = to_backend(v22_rgb_r_wide * float(0.95 + 0.05 * ch), xp, dtype=dt)
+                    s_ch = to_backend(v22_rgb_s_wide, xp, dtype=dt)
+                    st_pre = apply_bright_star_halos(
+                        st_pre,
+                        s_ch,
+                        r_ch,
+                        flux_threshold=2.0,
+                        eccentric_shift_yx=v22_rgb_ecc,
+                        secondary_ring_strength=v22_rgb_sec_ring,
+                        surface_brightness_mode=True,
+                        xp=xp,
+                        dtype=cfg.dtype,
+                    )
+                    if float(np.max(v22_rgb_sp_str)) > 0.0:
+                        st_pre = apply_long_diffraction_spikes(
+                            st_pre,
+                            to_backend(v22_rgb_sp_str, xp, dtype=dt),
+                            to_backend(v22_rgb_sp_len, xp, dtype=dt),
+                            angle_rad=to_backend(v22_rgb_sp_ang, xp, dtype=dt),
+                            n_vanes=v22_rgb_sp_vanes,
+                            flux_threshold=2.0,
+                            surface_brightness_mode=True,
+                            xp=xp,
+                            dtype=cfg.dtype,
+                        )
+                st_c = self._convolve_spatially_varying(st_pre, corner_psfs)
+                if not (v22_augment and v22_rgb_art_sel is not None and np.any(v22_rgb_art_sel)) and halo_rgb_on:
+                    st_c_base = st_c
                     st_c = apply_bright_star_halos(
                         st_c,
                         halo_strength=float(tint_rng.uniform(0.08, 0.28)),
@@ -1098,6 +1328,10 @@ class OnlineAstroPairGenerator:
                         xp=xp,
                         dtype=cfg.dtype,
                     )
+                    art_ch.append(xp.maximum(st_c - st_c_base, dt(0.0)))
+                else:
+                    art_delta_c = self._convolve_spatially_varying(xp.maximum(st_pre - st_pre_base, dt(0.0)), corner_psfs)
+                    art_ch.append(art_delta_c)
                 if ch == 0:
                     st_c = self._shift_subpixel_2d(st_c, adc_dy, adc_dx)
                     if defocus_on:
@@ -1127,11 +1361,23 @@ class OnlineAstroPairGenerator:
             starless_conv_rgb = xp.stack(sl_ch, axis=1)
             total_noisy_rgb = xp.stack(noisy_ch, axis=1)
             target_starless_rgb = total_noisy_rgb - target_stars_rgb
+            if v22_augment:
+                sat_rgb = tint_rng.uniform(0.0, 1.0, size=(batch_size,)) < 0.30
+                if np.any(sat_rgb):
+                    clip_rgb = np.where(sat_rgb, tint_rng.uniform(0.90, 1.60, size=(batch_size,)), 1e6).astype(np.float32)[
+                        :, None, None, None
+                    ]
+                    clip_rgb_xp = to_backend(clip_rgb, xp, dtype=dt)
+                    total_noisy_rgb = xp.minimum(total_noisy_rgb, clip_rgb_xp)
+                    target_starless_rgb = xp.minimum(target_starless_rgb, total_noisy_rgb)
+                    target_stars_rgb = total_noisy_rgb - target_starless_rgb
 
             sig_rgb = xp.maximum(xp.std(xp.minimum(total_noisy_rgb, dt(1.5)), axis=(-2, -1), keepdims=True), dt(1e-5))
             noise_est_rgb = sig_rgb * (dt(10.0) ** (-p_xp["snr_db"][:, None, None, None] / dt(20.0)))
             gt_star_mask_rgb = (xp.max(target_stars_rgb, axis=1, keepdims=True) > xp.maximum(dt(0.002), xp.mean(noise_est_rgb, axis=1, keepdims=True))).astype(dt)
             gt_gal_mask_rgb = (xp.max(galaxies_conv_rgb, axis=1, keepdims=True) > dt(0.004)).astype(dt)
+            art_stack_rgb = xp.stack(art_ch, axis=1)
+            gt_art_mask_rgb = (xp.max(art_stack_rgb, axis=1, keepdims=True) > dt(0.0015)).astype(dt)
 
             return {
                 "input": _to_torch(total_noisy_rgb, xp),
@@ -1141,9 +1387,14 @@ class OnlineAstroPairGenerator:
                 "galaxies_noiseless": _to_torch(galaxies_conv_rgb, xp),
                 "gt_star_mask": _to_torch(gt_star_mask_rgb, xp),
                 "gt_galaxy_core_mask": _to_torch(gt_gal_mask_rgb, xp),
+                "gt_artifact_mask": _to_torch(gt_art_mask_rgb, xp),
+                "has_v22_art": torch.from_numpy(
+                    (v22_rgb_art_sel.astype(bool)) if v22_rgb_art_sel is not None else np.zeros((batch_size,), dtype=bool)
+                ),
                 "star_coords": star_coords,
                 "star_fluxes": star_fluxes,
                 "galaxy_coords": gal_coords,
+                "has_adc": torch.from_numpy((adc_on > 0.5)),
                 "params": p_np,
             }
 
@@ -1182,6 +1433,11 @@ class OnlineAstroPairGenerator:
         noise_est = sig_rms_ref * (dt(10.0) ** (-p_xp["snr_db"][:, None, None] / dt(20.0)))
         gt_star_mask = (target_stars > xp.maximum(dt(0.002), dt(1.0) * noise_est)).astype(dt)
         gt_galaxy_core_mask = (galaxies_conv > dt(0.004)).astype(dt)
+        if v22_augment and v22_mono_art_delta is not None:
+            art_conv = self._convolve_spatially_varying(v22_mono_art_delta * transmission, corner_psfs)
+            gt_artifact_mask = (art_conv > dt(0.0015)).astype(dt)
+        else:
+            gt_artifact_mask = xp.zeros_like(gt_star_mask)
 
         def _expand_c(arr: Any) -> torch.Tensor:
             out = arr[:, None, :, :] if cfg.channels == 1 else xp.repeat(arr[:, None, :, :], cfg.channels, axis=1)
@@ -1195,6 +1451,8 @@ class OnlineAstroPairGenerator:
             "galaxies_noiseless": _expand_c(galaxies_conv),
             "gt_star_mask": _to_torch(gt_star_mask[:, None, :, :], xp),
             "gt_galaxy_core_mask": _to_torch(gt_galaxy_core_mask[:, None, :, :], xp),
+            "gt_artifact_mask": _to_torch(gt_artifact_mask[:, None, :, :], xp),
+            "has_v22_art": torch.from_numpy(v22_mono_art_sel.astype(bool)),
             "star_coords": star_coords,
             "star_fluxes": star_fluxes,
             "galaxy_coords": gal_coords,
@@ -1273,8 +1531,12 @@ class OnlineAstroPairGenerator:
         force_extreme_corners: bool = False,
         nebula_scale: float | None = None,
         v11_augment: bool = False,
+        v22_augment: bool = False,
     ) -> dict[str, Any]:
         """Generate spatially varying aberrated ``(input, target, cond_vec)`` Phase 3 deconvolution pairs."""
+        if v22_augment:
+            v11_augment = True
+            analytic_mix_prob = max(float(analytic_mix_prob), 0.65)
         xp = self.xp
         dt = self.dt
         cfg = self.config
@@ -1342,20 +1604,20 @@ class OnlineAstroPairGenerator:
                 self._param_seed_counter += 1
                 rng_mix = np.random.default_rng(self._param_seed_counter + 7000)
                 fwhm_mix = rng_mix.uniform(3.2, 5.8, size=batch_size)
-                ell_mix = rng_mix.uniform(0.30, 0.80 if v11_augment else 0.78, size=batch_size)
-                coma_mix = rng_mix.uniform(0.20, 1.15 if v11_augment else 0.95, size=batch_size)
+                ell_mix = rng_mix.uniform(0.35 if v22_augment else 0.30, 0.82 if v22_augment else (0.80 if v11_augment else 0.78), size=batch_size)
+                coma_mix = rng_mix.uniform(0.25 if v22_augment else 0.20, 1.20 if v22_augment else (1.15 if v11_augment else 0.95), size=batch_size)
                 psfs_radial = self._build_radial_coma_corner_psfs(
                     batch_size, fwhm_mix, ell_mix, coma_mix, coherent_tilt=False
                 )
                 psfs_tilt = self._build_radial_coma_corner_psfs(
                     batch_size,
                     fwhm_mix,
-                    np.clip(ell_mix + 0.08, 0.35, 0.80 if v11_augment else 0.78),
+                    np.clip(ell_mix + 0.08, 0.40 if v22_augment else 0.35, 0.82 if v22_augment else (0.80 if v11_augment else 0.78)),
                     coma_mix,
                     coherent_tilt=True,
                 )
                 u_mix = to_backend(rng_mix.uniform(0.0, 1.0, size=(batch_size, 1, 1, 1)), xp, dtype=dt)
-                half_ana = dt(0.5 * analytic_mix_prob)
+                half_ana = dt(0.4 * analytic_mix_prob if v22_augment else 0.5 * analytic_mix_prob)
                 corner_psfs = xp.where(
                     u_mix < half_ana,
                     psfs_radial,
@@ -1402,15 +1664,19 @@ class OnlineAstroPairGenerator:
         else:
             cond_rng = np.random.default_rng(self._param_seed_counter + 9001)
             cond_np = np.empty((batch_size, 3), dtype=np.float32)
+            p_co = 0.35 if v22_augment else 0.10
+            p_star_only = 0.48 if v22_augment else 0.25
+            p_non_only = 0.58 if v22_augment else 0.40
+            p_full = 0.85 if v22_augment else 0.75
             for idx_b in range(batch_size):
                 u_mode = float(cond_rng.uniform(0.0, 1.0))
-                if u_mode < 0.10:
+                if u_mode < p_co:
                     cond_np[idx_b] = (1.0, 0.0, 0.0)
-                elif u_mode < 0.25:
+                elif u_mode < p_star_only:
                     cond_np[idx_b] = (1.0, float(cond_rng.uniform(0.4, 1.0)), 0.0)
-                elif u_mode < 0.40:
+                elif u_mode < p_non_only:
                     cond_np[idx_b] = (1.0, 0.0, float(cond_rng.uniform(0.4, 1.0)))
-                elif u_mode < 0.75:
+                elif u_mode < p_full:
                     cond_np[idx_b] = (
                         1.0,
                         float(cond_rng.uniform(0.6, 1.0)),
@@ -1594,6 +1860,7 @@ class OnlineAstroPairGenerator:
                 "star_coords": star_coords,
                 "star_fluxes": star_fluxes,
                 "galaxy_coords": gal_coords,
+                "has_adc": torch.from_numpy((adc_on > 0.5)),
                 "params": p_np,
             }
 

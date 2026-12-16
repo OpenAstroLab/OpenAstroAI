@@ -44,6 +44,49 @@ class NAFBlock(nn.Module):
         return y + h2 * self.gamma
 
 
+class MultiScaleContextBridge(nn.Module):
+    """Translation-equivariant bottleneck context bridge for wide star halos (r>=50px) & long spikes.
+
+    Operates at 1/16 spatial scale with stride-1 dilated depthwise convolutions and wide
+    average-pooling branches (112px-240px receptive span). The final projection is zero-initialized
+    so warm-starting from v2.1 weights is bit-exact at Step 0.
+    """
+
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        if channels % 4 != 0:
+            raise ValueError(f"MultiScaleContextBridge requires channels divisible by 4, got {channels}")
+        q = channels // 4
+        self.norm = LayerNorm2d(channels)
+        self.b_d3 = nn.Sequential(
+            nn.Conv2d(channels, q, kernel_size=1, bias=True),
+            nn.Conv2d(q, q, kernel_size=3, padding=3, dilation=3, groups=q, bias=True),
+        )
+        self.b_d6 = nn.Sequential(
+            nn.Conv2d(channels, q, kernel_size=1, bias=True),
+            nn.Conv2d(q, q, kernel_size=3, padding=6, dilation=6, groups=q, bias=True),
+        )
+        self.b_p9 = nn.Sequential(
+            nn.AvgPool2d(kernel_size=9, stride=1, padding=4, count_include_pad=False),
+            nn.Conv2d(channels, q, kernel_size=1, bias=True),
+        )
+        self.b_p15 = nn.Sequential(
+            nn.AvgPool2d(kernel_size=15, stride=1, padding=7, count_include_pad=False),
+            nn.Conv2d(channels, q, kernel_size=1, bias=True),
+        )
+        self.gate_in = nn.Conv2d(channels, channels * 2, kernel_size=1, bias=True)
+        self.sg = SimpleGate()
+        self.fuse = nn.Conv2d(channels, channels, kernel_size=1, bias=True)
+        nn.init.zeros_(self.fuse.weight)
+        nn.init.zeros_(self.fuse.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.norm(x)
+        cat = torch.cat([self.b_d3(h), self.b_d6(h), self.b_p9(h), self.b_p15(h)], dim=1)
+        gated = self.sg(self.gate_in(cat))
+        return x + self.fuse(gated)
+
+
 @dataclass(frozen=True)
 class AstroStarSepConfig:
     """Configuration for :class:`AstroStarSepNet`."""
@@ -55,6 +98,7 @@ class AstroStarSepConfig:
     dec_starless_blk_nums: tuple[int, ...] = (2, 2, 2)
     dec_mask_blk_nums: tuple[int, ...] = (1, 1, 2)
     asinh_scale: float = 0.05
+    context_bridge: bool = False
     preset: str = "base"
 
     @classmethod
@@ -64,6 +108,7 @@ class AstroStarSepConfig:
         *,
         in_channels: int = 1,
         asinh_scale: float = 0.05,
+        context_bridge: bool = False,
     ) -> "AstroStarSepConfig":
         if preset == "base":
             return cls(
@@ -74,6 +119,7 @@ class AstroStarSepConfig:
                 dec_starless_blk_nums=(2, 2, 2),
                 dec_mask_blk_nums=(1, 1, 2),
                 asinh_scale=asinh_scale,
+                context_bridge=context_bridge,
                 preset="base",
             )
         if preset == "tiny":
@@ -85,6 +131,7 @@ class AstroStarSepConfig:
                 dec_starless_blk_nums=(1, 1, 1),
                 dec_mask_blk_nums=(1, 1, 1),
                 asinh_scale=asinh_scale,
+                context_bridge=context_bridge,
                 preset="tiny",
             )
         raise ValueError(f"Unknown AstroStarSepConfig preset {preset!r}; expected 'base' or 'tiny'")
@@ -150,6 +197,9 @@ class AstroStarSepNet(nn.Module):
             chan *= 2
 
         self.middle_blks = nn.ModuleList([NAFBlock(chan) for _ in range(cfg.middle_blk_num)])
+        self.context_bridge: MultiScaleContextBridge | None = (
+            MultiScaleContextBridge(chan) if cfg.context_bridge else None
+        )
         self.dec_starless = _DecoderBranch(chan, cfg.in_channels, cfg.dec_starless_blk_nums)
         self.dec_mask = _DecoderBranch(chan, 1, cfg.dec_mask_blk_nums)
         nn.init.constant_(self.dec_mask.ending.bias, -1.0)
@@ -167,6 +217,8 @@ class AstroStarSepNet(nn.Module):
             x = down(x)
         for blk in self.middle_blks:
             x = blk(x)
+        if self.context_bridge is not None:
+            x = self.context_bridge(x)
 
         delta_starless = self.dec_starless(x, encs)
         mask_logits = self.dec_mask(x, encs)

@@ -158,6 +158,10 @@ def _convert_wrapper_to_coreml(
     cfg = getattr(model_cpu, "config")
     in_channels = int(cfg.in_channels)
     psf_prior_channels = int(getattr(cfg, "psf_prior_channels", 0))
+    cond_dim = int(getattr(cfg, "cond_in_dim", spec["cond_dim"])) if spec["cond_dim"] > 0 else 0
+    default_cond = list(spec["default_cond"])
+    if cond_dim > len(default_cond):
+        default_cond.extend([0.0] * (cond_dim - len(default_cond)))
     wrapper = wrap_for_export(task_norm, model_cpu)
 
     ex_img = torch.randn(1, in_channels, tile_size, tile_size, dtype=torch.float32)
@@ -167,9 +171,9 @@ def _convert_wrapper_to_coreml(
         ct.TensorType(name=input_names[0], shape=(1, in_channels, tile_size, tile_size), dtype=np.float32)
     ]
 
-    if spec["cond_dim"] > 0:
-        ex_cond = torch.tensor([list(spec["default_cond"])], dtype=torch.float32)
-        ct_inputs.append(ct.TensorType(name=input_names[1], shape=(1, int(spec["cond_dim"])), dtype=np.float32))
+    if cond_dim > 0:
+        ex_cond = torch.tensor([default_cond[:cond_dim]], dtype=torch.float32)
+        ct_inputs.append(ct.TensorType(name=input_names[1], shape=(1, cond_dim), dtype=np.float32))
         if psf_prior_channels > 0:
             ex_psf = torch.zeros(1, psf_prior_channels, tile_size, tile_size, dtype=torch.float32)
             trace_args: tuple[torch.Tensor, ...] = (ex_img, ex_cond, ex_psf)
@@ -276,12 +280,17 @@ def export_coreml(
     cfg = getattr(model, "config")
     in_channels = int(cfg.in_channels)
     psf_prior_channels = int(getattr(cfg, "psf_prior_channels", 0))
+    cond_dim = int(getattr(cfg, "cond_in_dim", spec["cond_dim"])) if spec["cond_dim"] > 0 else 0
+    default_cond = list(spec["default_cond"])
+    if cond_dim > len(default_cond):
+        default_cond.extend([0.0] * (cond_dim - len(default_cond)))
     asinh_scale = float(cfg.asinh_scale)
     report: dict[str, Any] = {
         "task": task_norm,
         "architecture": spec["model_name"],
         "in_channels": in_channels,
         "psf_prior_channels": psf_prior_channels,
+        "cond_dim": cond_dim,
         "mlpackage": str(out_path),
         "n_params": int(model.count_parameters()) if hasattr(model, "count_parameters") else None,
         "tile_size": tile_size,
@@ -304,8 +313,8 @@ def export_coreml(
         input_names = list(spec["input_names"])
         output_name = spec["output_names"][0]
         feed: dict[str, np.ndarray] = {input_names[0]: sample_np}
-        if spec["cond_dim"] > 0:
-            cond_np = np.array([list(spec["default_cond"])], dtype=np.float32)
+        if cond_dim > 0:
+            cond_np = np.array([default_cond[:cond_dim]], dtype=np.float32)
             feed[input_names[1]] = cond_np
             if psf_prior_channels > 0:
                 psf_np = rng.uniform(-0.2, 0.5, size=(1, psf_prior_channels, tile_size, tile_size)).astype(np.float32)

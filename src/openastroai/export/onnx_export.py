@@ -189,6 +189,10 @@ def export_onnx(
     cfg = getattr(model, "config")
     in_channels = int(cfg.in_channels)
     psf_prior_channels = int(getattr(cfg, "psf_prior_channels", 0))
+    cond_dim = int(getattr(cfg, "cond_in_dim", spec["cond_dim"])) if spec["cond_dim"] > 0 else 0
+    default_cond = list(spec["default_cond"])
+    if cond_dim > len(default_cond):
+        default_cond.extend([0.0] * (cond_dim - len(default_cond)))
     asinh_scale = float(cfg.asinh_scale)
     wrapper = wrap_for_export(task_norm, model)
 
@@ -206,8 +210,8 @@ def export_onnx(
         output_names[0]: spatial_axes,
     }
 
-    if spec["cond_dim"] > 0:
-        ex_cond = torch.tensor([list(spec["default_cond"])], dtype=torch.float32)
+    if cond_dim > 0:
+        ex_cond = torch.tensor([default_cond[:cond_dim]], dtype=torch.float32)
         dynamic_axes[input_names[1]] = {0: "batch"}
         if psf_prior_channels > 0:
             ex_psf = torch.zeros(1, psf_prior_channels, tile_size, tile_size, dtype=torch.float32)
@@ -238,6 +242,7 @@ def export_onnx(
         "architecture": spec["model_name"],
         "in_channels": in_channels,
         "psf_prior_channels": psf_prior_channels,
+        "cond_dim": cond_dim,
         "onnx_path": str(out_path),
         "n_params": int(model.count_parameters()) if hasattr(model, "count_parameters") else None,
         "opset_version": opset_version,
@@ -258,8 +263,8 @@ def export_onnx(
         rng = np.random.default_rng(7)
         sample_np = rng.uniform(0.02, 2.5, size=(1, in_channels, tile_size, tile_size)).astype(np.float32)
         feed: dict[str, np.ndarray] = {input_names[0]: sample_np}
-        if spec["cond_dim"] > 0:
-            cond_np = np.array([list(spec["default_cond"])], dtype=np.float32)
+        if cond_dim > 0:
+            cond_np = np.array([default_cond[:cond_dim]], dtype=np.float32)
             feed[input_names[1]] = cond_np
             if psf_prior_channels > 0:
                 psf_np = rng.uniform(-0.2, 0.5, size=(1, psf_prior_channels, tile_size, tile_size)).astype(np.float32)

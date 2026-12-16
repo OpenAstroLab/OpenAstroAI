@@ -8,8 +8,8 @@
 #SBATCH --output=logs/phase3_deconv_%j.out
 
 set -euo pipefail
-export PATH="${HOME}/astroai_env/bin:$PATH"
-PY="${HOME}/astroai_env/bin/python"
+export PATH="/home/user/hnhuang/astroai_env/bin:$PATH"
+PY="/home/user/hnhuang/astroai_env/bin/python"
 
 "$PY" scripts/train_deconv.py \
   --preset base \

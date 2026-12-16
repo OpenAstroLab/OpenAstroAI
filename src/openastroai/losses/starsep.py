@@ -28,6 +28,7 @@ class StarSepCompositeLoss(nn.Module):
         w_undershoot: float = 0.0,
         w_local_bg: float = 0.0,
         w_rgb_color: float = 0.0,
+        w_artifact: float = 0.0,
     ) -> None:
         super().__init__()
         self.asinh_scale = float(asinh_scale)
@@ -40,6 +41,7 @@ class StarSepCompositeLoss(nn.Module):
         self.w_undershoot = float(w_undershoot)
         self.w_local_bg = float(w_local_bg)
         self.w_rgb_color = float(w_rgb_color)
+        self.w_artifact = float(w_artifact)
 
         self.wst = WaveletScattering2D(j_max=3, l_angles=4, eps=1e-12)
         self.rgb_phot_loss = DifferentiableRGBPhotometryLoss(asinh_scale=self.asinh_scale)
@@ -54,6 +56,7 @@ class StarSepCompositeLoss(nn.Module):
         target_stars: torch.Tensor,
         gt_star_mask: torch.Tensor,
         gt_galaxy_core_mask: torch.Tensor,
+        gt_artifact_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         starless = pred["starless"].float()
         stars = pred["stars"].float()
@@ -204,6 +207,22 @@ class StarSepCompositeLoss(nn.Module):
             total = total + self.w_rgb_color * loss_rgb
             loss_rgb_color_val = float(loss_rgb.detach().item())
 
+        loss_artifact_val = 0.0
+        if self.w_artifact > 0.0 and gt_artifact_mask is not None:
+            m_art = gt_artifact_mask.float() * (1.0 - m_gal)
+            art_sum = m_art.sum()
+            if float(art_sum.detach().item()) > 1.0:
+                denom_a = art_sum * float(starless.shape[1]) + 1e-4
+                art_sl = (m_art * torch.sqrt((y_sl - y_tsl) ** 2 + 1e-6)).sum() / denom_a
+                art_st = (m_art * torch.sqrt((y_st - y_tst) ** 2 + 1e-6)).sum() / denom_a
+                art_mask_pen = (m_art * F.relu(0.75 - star_mask)).sum() / (art_sum + 1e-4)
+                loss_art = art_sl + art_st + 0.5 * art_mask_pen
+                if x_cand is not None:
+                    art_cand = (m_art * torch.sqrt((y_cand - y_tsl) ** 2 + 1e-6)).sum() / denom_a
+                    loss_art = loss_art + 0.6 * art_cand
+                total = total + self.w_artifact * loss_art
+                loss_artifact_val = float(loss_art.detach().item())
+
         metrics = {
             "loss_total": float(total.detach().item()),
             "loss_starless": float(loss_starless.detach().item()),
@@ -215,5 +234,6 @@ class StarSepCompositeLoss(nn.Module):
             "loss_undershoot": loss_under_val,
             "loss_local_bg": loss_local_bg_val,
             "loss_rgb_color": loss_rgb_color_val,
+            "loss_artifact": loss_artifact_val,
         }
         return total, metrics

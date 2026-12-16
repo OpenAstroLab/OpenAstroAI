@@ -65,6 +65,107 @@ class LocalFiLMNAFBlock(nn.Module):
         return y + h2 * self.gamma
 
 
+class CorrectOnlyAdapter(nn.Module):
+    """Dedicated local-equivariant aberration-correction adapter gated strictly to Correct-Only mode.
+
+    Consumes ``[y_in, y_base, psf_map]`` (all translation-equivariant with reflect padding and
+    local pooling) and predicts an Asinh residual strictly multiplied by
+    ``co_gate = clamp(1 - 2 * max(sharpen_stars, sharpen_nonstellar), 0, 1)``.
+    Therefore standard sharpening modes (``max(s_star, s_non) >= 0.5``) remain bit-for-bit
+    identical to frozen v2.1 weights!
+    """
+
+    def __init__(self, in_channels: int = 3, psf_channels: int = 3, width: int = 32) -> None:
+        super().__init__()
+        self.unshuffle = nn.PixelUnshuffle(2)
+        self.shuffle = nn.PixelShuffle(2)
+        in_ch = (in_channels * 2 + psf_channels) * 4
+        self.intro = nn.Conv2d(in_ch, width, kernel_size=3, padding=1, padding_mode="reflect", bias=True)
+
+        def _blk(c: int) -> nn.Sequential:
+            return nn.Sequential(
+                LayerNorm2d(c),
+                nn.Conv2d(c, c * 2, kernel_size=1, bias=True),
+                nn.Conv2d(c * 2, c * 2, kernel_size=3, padding=1, groups=c * 2, padding_mode="reflect", bias=True),
+                SimpleGate(),
+                nn.Conv2d(c, c, kernel_size=1, bias=True),
+            )
+
+        self.enc0 = nn.ModuleList([_blk(width), _blk(width)])
+        self.down0 = nn.Conv2d(width, width * 2, kernel_size=2, stride=2, bias=True)
+        self.enc1 = nn.ModuleList([_blk(width * 2), _blk(width * 2)])
+        self.down1 = nn.Conv2d(width * 2, width * 4, kernel_size=2, stride=2, bias=True)
+        self.enc2 = nn.ModuleList([_blk(width * 4), _blk(width * 4)])
+        self.down2 = nn.Conv2d(width * 4, width * 4, kernel_size=2, stride=2, bias=True)
+
+        bc = width * 4
+        self.mid = nn.ModuleList([_blk(bc), _blk(bc), _blk(bc)])
+
+        self.up2 = nn.Sequential(nn.Conv2d(bc, bc * 4, 1, bias=False), nn.PixelShuffle(2))
+        self.dec2 = nn.ModuleList([_blk(bc), _blk(bc)])
+        self.up1 = nn.Sequential(nn.Conv2d(bc, width * 2 * 4, 1, bias=False), nn.PixelShuffle(2))
+        self.dec1 = nn.ModuleList([_blk(width * 2), _blk(width * 2)])
+        self.up0 = nn.Sequential(nn.Conv2d(width * 2, width * 4, 1, bias=False), nn.PixelShuffle(2))
+        self.dec0 = nn.ModuleList([_blk(width), _blk(width)])
+
+        self.ending = nn.Conv2d(width, in_channels * 4, kernel_size=3, padding=1, padding_mode="reflect", bias=True)
+        nn.init.zeros_(self.ending.weight)
+        nn.init.zeros_(self.ending.bias)
+
+    def forward(self, y_pad: torch.Tensor, y_base_pad: torch.Tensor, psf_pad: torch.Tensor | None) -> torch.Tensor:
+        if psf_pad is not None:
+            inp = torch.cat([y_pad, y_base_pad, psf_pad], dim=1)
+        else:
+            inp = torch.cat([y_pad, y_base_pad], dim=1)
+        x = self.intro(self.unshuffle(inp))
+        for b in self.enc0:
+            x = x + b(x)
+        e0 = x
+        x = self.down0(e0)
+        for b in self.enc1:
+            x = x + b(x)
+        e1 = x
+        x = self.down1(e1)
+        for b in self.enc2:
+            x = x + b(x)
+        e2 = x
+        x = self.down2(e2)
+        for b in self.mid:
+            x = x + b(x)
+        x = self.up2(x) + e2
+        for b in self.dec2:
+            x = x + b(x)
+        x = self.up1(x) + e1
+        for b in self.dec1:
+            x = x + b(x)
+        x = self.up0(x) + e0
+        for b in self.dec0:
+            x = x + b(x)
+        return self.shuffle(self.ending(x))
+
+
+class SpatialPSFFiLM(nn.Module):
+    """Zero-initialized spatially varying FiLM injector driven by downsampled local PSF maps."""
+
+    def __init__(self, psf_channels: int, feat_channels: int, cond_dim: int) -> None:
+        super().__init__()
+        mid = max(16, min(64, feat_channels // 4))
+        self.psf_enc = nn.Sequential(
+            nn.Conv2d(psf_channels, mid, kernel_size=1, bias=True),
+            nn.SiLU(),
+        )
+        self.cond_gate = nn.Linear(cond_dim, mid)
+        self.to_film = nn.Conv2d(mid, feat_channels * 2, kernel_size=1, bias=True)
+        nn.init.zeros_(self.to_film.weight)
+        nn.init.zeros_(self.to_film.bias)
+
+    def forward(self, x: torch.Tensor, psf_scaled: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+        h = self.psf_enc(psf_scaled) + self.cond_gate(cond).unsqueeze(-1).unsqueeze(-1)
+        gb = self.to_film(F.silu(h))
+        scale, shift = gb.chunk(2, dim=1)
+        return x * (1.0 + scale) + shift
+
+
 @dataclass(frozen=True)
 class AstroDeconvConfig:
     """Configuration for :class:`AstroDeconvNAFNet`."""
@@ -77,6 +178,8 @@ class AstroDeconvConfig:
     cond_dim: int = 64
     asinh_scale: float = 0.05
     psf_prior_channels: int = 0
+    psf_multiscale: bool = False
+    correct_only_adapter: bool = False
     preset: str = "base"
 
     @classmethod
@@ -87,6 +190,8 @@ class AstroDeconvConfig:
         in_channels: int = 1,
         asinh_scale: float = 0.05,
         psf_prior_channels: int = 0,
+        psf_multiscale: bool = False,
+        correct_only_adapter: bool = False,
     ) -> "AstroDeconvConfig":
         if preset == "base":
             return cls(
@@ -98,6 +203,8 @@ class AstroDeconvConfig:
                 cond_dim=64,
                 asinh_scale=asinh_scale,
                 psf_prior_channels=psf_prior_channels,
+                psf_multiscale=psf_multiscale,
+                correct_only_adapter=correct_only_adapter,
                 preset="base",
             )
         if preset == "tiny":
@@ -110,6 +217,8 @@ class AstroDeconvConfig:
                 cond_dim=32,
                 asinh_scale=asinh_scale,
                 psf_prior_channels=psf_prior_channels,
+                psf_multiscale=psf_multiscale,
+                correct_only_adapter=correct_only_adapter,
                 preset="tiny",
             )
         raise ValueError(f"Unknown AstroDeconvConfig preset {preset!r}; expected 'base' or 'tiny'")
@@ -173,6 +282,15 @@ class AstroDeconvNAFNet(nn.Module):
         self.middle_blks = nn.ModuleList(
             [LocalFiLMNAFBlock(chan, cfg.cond_dim) for _ in range(cfg.middle_blk_num)]
         )
+        self.psf_multiscale = bool(cfg.psf_multiscale and self.psf_prior_channels > 0)
+        if self.psf_multiscale:
+            self.middle_psf_film: SpatialPSFFiLM | None = SpatialPSFFiLM(
+                self.psf_prior_channels, chan, cfg.cond_dim
+            )
+            self.dec_psf_films: nn.ModuleList | None = nn.ModuleList()
+        else:
+            self.middle_psf_film = None
+            self.dec_psf_films = None
 
         for num in cfg.dec_blk_nums:
             self.ups.append(
@@ -183,6 +301,18 @@ class AstroDeconvNAFNet(nn.Module):
             )
             chan //= 2
             self.decoders.append(nn.ModuleList([LocalFiLMNAFBlock(chan, cfg.cond_dim) for _ in range(num)]))
+            if self.dec_psf_films is not None:
+                self.dec_psf_films.append(SpatialPSFFiLM(self.psf_prior_channels, chan, cfg.cond_dim))
+
+        self.correct_only_adapter: CorrectOnlyAdapter | None = (
+            CorrectOnlyAdapter(
+                in_channels=cfg.in_channels,
+                psf_channels=self.psf_prior_channels,
+                width=(16 if cfg.preset == "tiny" else 32),
+            )
+            if cfg.correct_only_adapter
+            else None
+        )
 
     def count_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters())
@@ -204,14 +334,23 @@ class AstroDeconvNAFNet(nn.Module):
             encs.append(x)
             x = down(x)
 
+        if self.middle_psf_film is not None and psf_pad is not None:
+            psf_mid = F.avg_pool2d(psf_pad, kernel_size=self.pad_multiple, stride=self.pad_multiple)
+            x = self.middle_psf_film(x, psf_mid, cond)
+
         for blk in self.middle_blks:
             x = blk(x, cond)
 
-        for dec_blocks, up, enc_skip in zip(self.decoders, self.ups, reversed(encs)):
+        dec_scale = self.pad_multiple // 2
+        for idx_dec, (dec_blocks, up, enc_skip) in enumerate(zip(self.decoders, self.ups, reversed(encs))):
             x = up(x)
             x = x + enc_skip
+            if self.dec_psf_films is not None and psf_pad is not None:
+                psf_dec = F.avg_pool2d(psf_pad, kernel_size=dec_scale, stride=dec_scale)
+                x = self.dec_psf_films[idx_dec](x, psf_dec, cond)
             for blk in dec_blocks:
                 x = blk(x, cond)
+            dec_scale //= 2
 
         return self.shuffle(self.ending(x))
 
@@ -240,10 +379,16 @@ class AstroDeconvNAFNet(nn.Module):
             psf_pad = F.pad(psf_in, (0, pad_w, 0, pad_h), mode="reflect") if (pad_h > 0 or pad_w > 0) else psf_in
         cond_emb = self.cond_mlp(cond_vec)
         delta = self._run_unet(y_pad, cond_emb, psf_pad)
+        alpha = torch.clamp(cond_vec[:, 0], 0.0, 1.0).view(-1, 1, 1, 1)
+        if self.correct_only_adapter is not None:
+            max_sharp = torch.maximum(cond_vec[:, 1], cond_vec[:, 2])
+            co_gate = torch.clamp(1.0 - 2.0 * max_sharp, 0.0, 1.0).view(-1, 1, 1, 1)
+            y_base_pad = y_pad + alpha * delta
+            co_delta = self.correct_only_adapter(y_pad, y_base_pad, psf_pad)
+            delta = delta + co_gate * co_delta
         if pad_h > 0 or pad_w > 0:
             delta = delta[:, :, :h, :w]
 
-        alpha = torch.clamp(cond_vec[:, 0], 0.0, 1.0).view(-1, 1, 1, 1)
         if torch.is_autocast_enabled():
             with torch.amp.autocast(x.device.type, enabled=False):
                 y_out = y_in.float() + alpha.float() * delta.float()

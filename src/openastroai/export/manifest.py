@@ -90,6 +90,8 @@ def _inspect_artifact_signature(artifact: Path, fmt: str, spec: dict[str, Any]) 
     base_inputs = list(spec["input_names"])
     in_channels = int(spec.get("in_channels", 1))
     psf_prior_channels = 0
+    cond_dim = int(spec.get("cond_dim", 0))
+    cond_name = base_inputs[1] if cond_dim > 0 and len(base_inputs) > 1 else None
     inputs = list(base_inputs)
 
     if fmt == "pytorch":
@@ -100,6 +102,8 @@ def _inspect_artifact_signature(artifact: Path, fmt: str, spec: dict[str, Any]) 
         if isinstance(cfg, dict):
             in_channels = int(cfg.get("in_channels", in_channels))
             psf_prior_channels = int(cfg.get("psf_prior_channels", 0))
+            if cond_dim > 0 and "cond_in_dim" in cfg:
+                cond_dim = int(cfg["cond_in_dim"])
             if psf_prior_channels > 0 and "psf_map" not in inputs:
                 inputs.append("psf_map")
     elif fmt == "onnx" and importlib.util.find_spec("onnx") is not None:
@@ -114,6 +118,8 @@ def _inspect_artifact_signature(artifact: Path, fmt: str, spec: dict[str, Any]) 
                 in_channels = int(dims[1])
             elif inp.name == "psf_map" and len(dims) >= 2 and dims[1] > 0:
                 psf_prior_channels = int(dims[1])
+            elif cond_name is not None and inp.name == cond_name and len(dims) >= 2 and dims[1] > 0:
+                cond_dim = int(dims[1])
     elif fmt == "coreml" and (artifact / "Manifest.json").exists() and importlib.util.find_spec("coremltools") is not None:
         import coremltools as ct
 
@@ -128,11 +134,14 @@ def _inspect_artifact_signature(artifact: Path, fmt: str, spec: dict[str, Any]) 
                     in_channels = int(shape[1])
                 elif inp.name == "psf_map" and len(shape) >= 2 and int(shape[1]) > 0:
                     psf_prior_channels = int(shape[1])
+                elif cond_name is not None and inp.name == cond_name and len(shape) >= 2 and int(shape[1]) > 0:
+                    cond_dim = int(shape[1])
 
     return {
         "inputs": inputs,
         "in_channels": in_channels,
         "psf_prior_channels": psf_prior_channels,
+        "cond_dim": cond_dim,
     }
 
 
@@ -140,7 +149,7 @@ def build_release_manifest(
     artifacts_dir: str | Path,
     *,
     output_path: str | Path | None = None,
-    version: str = "2.1.1",
+    version: str = "3.0.0",
     release_base_url: str | None = None,
 ) -> dict[str, Any]:
     """Build a SHA-256 verified local (or GitHub Releases) artifact manifest."""
@@ -193,7 +202,7 @@ def build_release_manifest(
                 "outputs": list(spec["output_names"]),
                 "in_channels": int(ref_sig["in_channels"]),
                 "psf_prior_channels": int(ref_sig["psf_prior_channels"]),
-                "cond_dim": int(spec["cond_dim"]),
+                "cond_dim": int(ref_sig["cond_dim"]),
                 "multiple_of": 16,
                 "domain": "linear_32bit_float_asinh",
                 "artifacts": formats,
