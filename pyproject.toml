@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openastroai"
+version = "2.1.1"
+description = "Open-source astrophotography restoration AI engine with photometric & weak-lensing fidelity, powered by ObsCU."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "torch>=2.1",
+    "einops>=0.7",
+    "obscu",
+]
+
+[project.scripts]
+openastroai = "openastroai.cli:main"
+
+[project.optional-dependencies]
+gpu = ["cupy-cuda12x>=13.0"]
+dev = ["pytest>=7.4"]
+export = ["onnx>=1.15", "onnxruntime>=1.17"]
+coreml = ["coremltools>=8.0"]
+io = ["astropy>=6.0", "tifffile>=2024.1"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
