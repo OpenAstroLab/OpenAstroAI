@@ -78,7 +78,7 @@ def eval_starsep_extreme_artifacts(pipe: AstroPipeline, bg_paths: list[Path]) ->
     h, w = 512, 512
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
 
-    for bg_raw in bgs[:3]:
+    for bg_raw in bgs:
         bh, bw = bg_raw.shape
         y0 = max(0, (bh - h) // 2)
         x0 = max(0, (bw - w) // 2)
@@ -133,6 +133,7 @@ def eval_starsep_extreme_artifacts(pipe: AstroPipeline, bg_paths: list[Path]) ->
             dst.append(float(np.median(resid[m_arr] / denom) * 100.0))
 
     return {
+        "n_bg_frames_used": len(core_res),
         "core_residual_median_pct": round(float(np.median(core_res)), 2),
         "long_spike_tip_residual_median_pct": round(float(np.median(spike_res)), 2),
         "ring16_residual_median_pct": round(float(np.median(r16_res)), 2),
@@ -152,7 +153,9 @@ def eval_denoise_structured_noise(
         return {"skipped": True, "reason": "real_fits paths missing"}
 
     metrics: dict[str, list[float]] = {"white": [], "row_banding": [], "walking": [], "mottle_s5": []}
-    for bg_idx, bg_raw in enumerate(bgs[:3]):
+    n_used = 0
+    for bg_idx, bg_raw in enumerate(bgs):
+        n_used += 1
         h, w = min(512, bg_raw.shape[0]), min(512, bg_raw.shape[1])
         bg = bg_raw[:h, :w].astype(np.float32)
         _, sig = estimate_sky_stats(bg)
@@ -208,7 +211,9 @@ def eval_denoise_structured_noise(
                 rem_rms = float(np.std(den_p - ref_out))
                 metrics[key].append(rem_rms / max(float(np.std(pert)), 1e-12) * 100.0)
 
-    return {f"{k}_remaining_rms_pct": round(float(np.median(v)), 2) for k, v in metrics.items()}
+    res: dict[str, Any] = {"n_bg_frames_used": n_used}
+    res.update({f"{k}_remaining_rms_pct": round(float(np.median(v)), 2) for k, v in metrics.items()})
+    return res
 
 
 def main() -> None:

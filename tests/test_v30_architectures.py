@@ -371,5 +371,11 @@ def test_v301_hardening_psf_none_cogate_guard_cli_and_manifest_sha_check(tmp_pat
     res_ok = generate_scientific_report(rdir, manifest_path=manifest_p)
     assert res_ok["all_passed"] is True
 
+    # Missing expected SHA in manifest must FAIL rather than silently skipping
+    manifest_p.write_text(json.dumps({"models": {"denoise": {"artifacts": {"pytorch": {}}}}}), encoding="utf-8")
+    res_missing = generate_scientific_report(rdir, manifest_path=manifest_p)
+    assert res_missing["all_passed"] is False
+    assert any(c["value"] == "MANIFEST_SHA_MISSING" and not c["passed"] for c in res_missing["checks"])
+
 
 

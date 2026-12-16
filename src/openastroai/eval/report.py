@@ -328,6 +328,14 @@ def generate_scientific_report(
                     models_meta.get(task_key, {}).get("artifacts", {}).get(fmt_key, {}).get("sha256")
                 )
                 if not expected_sha:
+                    _add_check(
+                        checks,
+                        phase="Provenance (SHA Match)",
+                        metric=f"{src_label}",
+                        value="MANIFEST_SHA_MISSING",
+                        threshold=f"manifest[{task_key}.{fmt_key}].sha256 present",
+                        passed=False,
+                    )
                     continue
                 if got_sha is None:
                     _add_check(
