@@ -149,7 +149,7 @@ def build_release_manifest(
     artifacts_dir: str | Path,
     *,
     output_path: str | Path | None = None,
-    version: str = "3.0.0",
+    version: str = "3.0.1",
     release_base_url: str | None = None,
 ) -> dict[str, Any]:
     """Build a SHA-256 verified local (or GitHub Releases) artifact manifest."""

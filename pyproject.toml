@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openastroai"
-version = "3.0.0"
+version = "3.0.1"
 description = "Open-source astrophotography restoration AI engine with photometric & weak-lensing fidelity, powered by ObsCU."
 readme = "README.md"
 requires-python = ">=3.10"

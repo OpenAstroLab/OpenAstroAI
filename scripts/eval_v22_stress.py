@@ -222,13 +222,31 @@ def main() -> None:
 
     pipe = AstroPipeline(models_dir=args.models_dir, backend=args.backend, device=args.device)
     real_dir = Path(args.real_fits_dir)
-    bg_paths = [real_dir / fn for fn in ("m51_dss2r.fits", "m74_dss2r.fits", "ngc4565_dss2r.fits")]
-    if not any(p.exists() for p in bg_paths):
-        bg_paths = sorted(real_dir.glob("*.fits"))[:3]
+    preferred = (
+        "m51_dss2r.fits",
+        "m13_dss2r.fits",
+        "m42_dss2r.fits",
+        "m51_ls_dr10_r.fits",
+        "m74_ls_dr10_r.fits",
+        "ngc4565_ls_dr10_r.fits",
+    )
+    bg_paths = [real_dir / fn for fn in preferred if (real_dir / fn).exists()]
+    if len(bg_paths) < 3:
+        for p in sorted(real_dir.glob("*.fits")):
+            if p not in bg_paths:
+                bg_paths.append(p)
+    if not bg_paths:
+        raise FileNotFoundError(f"No real FITS backgrounds found in {real_dir}")
 
+    model_sha256 = {
+        task: pipe.get_runner(task).model_sha256
+        for task in pipe.available_tasks()
+    }
     out: dict[str, Any] = {
         "models_dir": args.models_dir,
         "backend": args.backend,
+        "bg_frames": [p.name for p in bg_paths],
+        "model_sha256": model_sha256,
         "deconv_corner_coma": eval_deconv_rgb_corner_coma(pipe),
         "starsep_extreme_artifacts": eval_starsep_extreme_artifacts(pipe, bg_paths),
         "denoise_structured_noise": eval_denoise_structured_noise(pipe, bg_paths, structured_denoise=0.0),

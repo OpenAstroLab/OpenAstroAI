@@ -77,6 +77,7 @@ class CorrectOnlyAdapter(nn.Module):
 
     def __init__(self, in_channels: int = 3, psf_channels: int = 3, width: int = 32) -> None:
         super().__init__()
+        self.psf_channels = int(psf_channels)
         self.unshuffle = nn.PixelUnshuffle(2)
         self.shuffle = nn.PixelShuffle(2)
         in_ch = (in_channels * 2 + psf_channels) * 4
@@ -113,7 +114,13 @@ class CorrectOnlyAdapter(nn.Module):
         nn.init.zeros_(self.ending.bias)
 
     def forward(self, y_pad: torch.Tensor, y_base_pad: torch.Tensor, psf_pad: torch.Tensor | None) -> torch.Tensor:
-        if psf_pad is not None:
+        if self.psf_channels > 0:
+            if psf_pad is None:
+                psf_pad = torch.zeros(
+                    (y_pad.shape[0], self.psf_channels, y_pad.shape[2], y_pad.shape[3]),
+                    device=y_pad.device,
+                    dtype=y_pad.dtype,
+                )
             inp = torch.cat([y_pad, y_base_pad, psf_pad], dim=1)
         else:
             inp = torch.cat([y_pad, y_base_pad], dim=1)

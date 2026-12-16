@@ -79,10 +79,18 @@ def main() -> None:
             diff_in = float((out - degraded).abs().max().item())
             strength_sweep[str(alpha)] = {"psnr_asinh_db": round(psnr, 3), "max_diff_from_input": round(diff_in, 6)}
 
+    from openastroai.export.manifest import compute_sha256
+
+    dev_name = (
+        torch.cuda.get_device_name(0)
+        if torch.cuda.is_available()
+        else ("Apple Silicon MPS" if device.type == "mps" else "CPU")
+    )
     report = {
         "checkpoint": args.checkpoint,
+        "checkpoint_sha256": compute_sha256(args.checkpoint),
         "n_params": model.count_parameters(),
-        "device": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU",
+        "device": dev_name,
         "suite": suite,
         "strength_sweep": strength_sweep,
     }

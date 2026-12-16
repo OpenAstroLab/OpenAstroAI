@@ -255,6 +255,7 @@ def main() -> None:
         if step % args.eval_every == 0 or step == args.steps:
             ema_model.eval()
             val_gen._param_seed_counter = 777
+            eval_struct = 1.0 if (args.structured_adapter or args.freeze_base) else 0.0
 
             def _eval_fn(x_in: torch.Tensor) -> torch.Tensor:
                 with torch.no_grad():
@@ -262,7 +263,7 @@ def main() -> None:
                         x_in.to(device).float(),
                         denoise_strength=1.0,
                         detail_preserve=0.5,
-                        structured_denoise=0.0,
+                        structured_denoise=eval_struct,
                     ).float()
 
             metrics = evaluate_denoise_suite(
@@ -274,8 +275,9 @@ def main() -> None:
                 asinh_scale=cfg_model.asinh_scale,
             )
             metrics["step"] = step
+            metrics["eval_structured_denoise"] = eval_struct
             history.append(metrics)
-            print(f"  [eval step {step}] {json.dumps(metrics)}", flush=True)
+            print(f"  [eval step {step} s={eval_struct:.1f}] {json.dumps(metrics)}", flush=True)
 
             # Prioritize unbiased signed photometry (< 0.5%) and cal R2 >= 0.999, then maximize PSNR gain
             signed_bias_abs = abs(metrics["median_signed_phot_bias_pct"])

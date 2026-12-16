@@ -282,3 +282,94 @@ def test_v30_frozen_base_adapters_exact_invariance_and_export(tmp_path: Path) ->
             assert rep_c["pytorch_vs_coreml_asinh_mae"] < 1e-2
 
 
+def test_v301_hardening_psf_none_cogate_guard_cli_and_manifest_sha_check(tmp_path: Path) -> None:
+    """Verify v3.0.1 hardening fixes: psf_map=None fallback, stretched co_gate guard, CLI flag, and report SHA check."""
+    import json
+    import warnings
+    from openastroai.cli import main as cli_main
+    from openastroai.eval.report import generate_scientific_report
+    from openastroai.io import save_astro_image
+    from openastroai.runtime import AstroPipeline
+
+    # 1. Direct PyTorch Deconv RGB + CorrectOnlyAdapter with psf_map=None must not crash with channel mismatch
+    dec = AstroDeconvNAFNet(
+        AstroDeconvConfig.from_preset("tiny", in_channels=3, psf_prior_channels=3, correct_only_adapter=True)
+    ).eval()
+    x3 = torch.rand(1, 3, 64, 64) + 0.05
+    with torch.no_grad():
+        out_none = dec(x3, correct_only=True, psf_map=None)
+        out_zero = dec(x3, correct_only=True, psf_map=torch.zeros_like(x3))
+    assert out_none.shape == x3.shape
+    assert float((out_none - out_zero).abs().max().item()) < 1e-6
+
+    # 2. Stretched-image damping on 3-ch Deconv RGB must keep max(s_star, s_non) >= 0.5 (co_gate == 0.0)
+    dec_pt = tmp_path / "deconv_rgb_psf_v2.pt"
+    torch.save({"config": dec.config.__dict__, "model_state_dict": dec.state_dict()}, dec_pt)
+    pipe_dec = AstroPipeline(deconv_rgb_model=dec_pt, backend="pytorch", device="cpu")
+    img_rgb = (np.random.default_rng(7).uniform(0.05, 0.9, size=(3, 64, 64))).astype(np.float32)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _ = pipe_dec.deconv(
+            img_rgb,
+            correct_strength=1.0,
+            sharpen_stars=0.85,
+            sharpen_nonstellar=0.65,
+            normalize="auto",
+            domain_mode="stretched",
+            rgb_model_policy="native",
+        )
+    runner_dec = pipe_dec.get_runner("deconv_rgb")
+    assert runner_dec.last_effective_cond is not None
+    c_eff, s_star_eff, s_non_eff = runner_dec.last_effective_cond
+    assert max(s_star_eff, s_non_eff) >= 0.5 - 1e-6
+    assert c_eff < 1.0
+    assert "co_gate_guard" in runner_dec.last_guardrails
+
+    # 3. CLI --structured-denoise flag passes 3rd cond and emits non-photometric warning & guardrail
+    den = AstroDenoiseNAFNet(
+        AstroDenoiseConfig.from_preset("tiny", in_channels=1, cond_in_dim=3, structured_adapter=True)
+    ).eval()
+    den_pt = tmp_path / "denoise_nafnet_phase1.pt"
+    torch.save({"config": den.config.__dict__, "model_state_dict": den.state_dict()}, den_pt)
+    in_fits = tmp_path / "in.fits"
+    out_fits = tmp_path / "out.fits"
+    save_astro_image(in_fits, np.random.default_rng(11).uniform(0.04, 0.2, size=(64, 64)).astype(np.float32))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        rc = cli_main([
+            "denoise", str(in_fits), "-o", str(out_fits),
+            "--model", str(den_pt), "--backend", "pytorch", "--device", "cpu",
+            "--structured-denoise", "0.5",
+        ])
+    assert rc == 0
+    assert out_fits.exists()
+    assert any("NOT photometrically calibrated" in str(w.message) for w in caught)
+
+    # 4. generate_scientific_report(..., manifest_path=...) catches stale/mismatched SHA-256
+    rdir = tmp_path / "reports"
+    rdir.mkdir()
+    (rdir / "phase1_denoise_eval.json").write_text(json.dumps({
+        "checkpoint_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "device": "CPU",
+        "suite": {"psnr_gain_asinh_db": 4.0, "cal_median_signed_phot_bias_pct": 0.1, "cal_phot_r2": 0.995},
+    }), encoding="utf-8")
+    manifest_p = tmp_path / "manifest.json"
+    manifest_p.write_text(json.dumps({
+        "models": {
+            "denoise": {"artifacts": {"pytorch": {"sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}}
+        }
+    }), encoding="utf-8")
+    res_fail = generate_scientific_report(rdir, manifest_path=manifest_p)
+    assert res_fail["all_passed"] is False
+    assert any(c["phase"] == "Provenance (SHA Match)" and not c["passed"] for c in res_fail["checks"])
+
+    manifest_p.write_text(json.dumps({
+        "models": {
+            "denoise": {"artifacts": {"pytorch": {"sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}
+        }
+    }), encoding="utf-8")
+    res_ok = generate_scientific_report(rdir, manifest_path=manifest_p)
+    assert res_ok["all_passed"] is True
+
+
+

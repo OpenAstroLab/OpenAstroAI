@@ -377,6 +377,17 @@ class AstroModelRunner:
             if use_linked:
                 guardrails.append("rgb_linked_scale")
 
+        if self.task == "denoise" and eff_cond is not None and len(eff_cond) >= 3 and eff_cond[2] > 0.0:
+            guardrails.append("structured_denoise_non_photometric")
+            if warn_domain:
+                warnings.warn(
+                    "structured_denoise > 0 enables the v3.0 aesthetic CMOS mottle/banding adapter, "
+                    "which is NOT photometrically calibrated (attenuates stellar flux at high values). "
+                    "Keep structured_denoise=0.0 for scientific photometry.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+
         limit_deconv = False
         if self.task == "deconv" and channels.size:
             assert eff_cond is not None
@@ -391,7 +402,24 @@ class AstroModelRunner:
             if is_stretched:
                 damp = min(damp, 0.45)
                 guardrails.append("stretched_damping")
-            eff_cond = (correction, star * damp, nonstellar * damp)
+            eff_star = star * damp
+            eff_non = nonstellar * damp
+            # Guard native 3-ch Deconv RGB CorrectOnlyAdapter (co_gate = clamp(1 - 2*max(s_star, s_non), 0, 1)):
+            # damping a standard sharpening request (max >= 0.5) must never push max(eff_star, eff_non) < 0.5
+            # and inadvertently open the untested CorrectOnlyAdapter transition zone.
+            if self.in_channels == 3 and damp < 1.0 and max(star, nonstellar) >= 0.5 and max(eff_star, eff_non) < 0.5:
+                max_damped = max(eff_star, eff_non)
+                if max_damped > 1e-6:
+                    scale_up = 0.5 / max_damped
+                    eff_star = min(1.0, eff_star * scale_up)
+                    eff_non = min(1.0, eff_non * scale_up)
+                    correction *= max(0.25, 1.0 / scale_up)
+                else:
+                    eff_star = 0.5 if star >= nonstellar else 0.0
+                    eff_non = 0.5 if nonstellar > star else 0.0
+                    correction *= 0.25
+                guardrails.append("co_gate_guard")
+            eff_cond = (correction, eff_star, eff_non)
             limit_deconv = norm_params is not None and damp < 1.0
         if channels.size:
             self.last_effective_cond = eff_cond
@@ -740,7 +768,11 @@ class AstroPipeline:
         )
         provenance = self._provenance(runner, normalize, domain_mode, nan_policy, rgb_mode)
         assert isinstance(out_arr, np.ndarray)
-        hist = f"OpenAstroAI Denoise ({runner.backend}) strength={strength:.3f} detail={detail_preserve:.3f} {provenance}"
+        struct_str = f" structured={structured_denoise:.3f}" if runner.cond_dim >= 3 else ""
+        hist = (
+            f"OpenAstroAI Denoise ({runner.backend}) strength={strength:.3f} "
+            f"detail={detail_preserve:.3f}{struct_str} {provenance}"
+        )
         return self._repack_output(out_arr, template, hist, output_path)
 
     def starsep(

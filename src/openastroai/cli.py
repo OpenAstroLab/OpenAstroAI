@@ -29,6 +29,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_den.add_argument("--device", default="auto", type=str)
     p_den.add_argument("--strength", type=float, default=1.0)
     p_den.add_argument("--detail", type=float, default=0.65)
+    p_den.add_argument(
+        "--structured-denoise",
+        type=float,
+        default=0.0,
+        help="Optional aesthetic CMOS banding/mottle suppression [0, 1] (non-photometric; keep 0.0 for science)",
+    )
     p_den.add_argument("--normalize", default="auto", choices=("auto", "none"))
     p_den.add_argument("--domain-mode", default="auto", choices=("auto", "linear", "stretched"))
     p_den.add_argument("--nan-policy", default="preserve", choices=("preserve", "fill"))
@@ -93,7 +99,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--reports-dir", default="reports", type=str)
     p_rep.add_argument("--output", default="reports/SCIENTIFIC_VALIDATION_REPORT.md", type=str)
     p_rep.add_argument("--json-output", default=None, type=str)
-    p_rep.add_argument("--strict", action="store_true", help="Fail if any canonical validation report JSON is missing")
+    p_rep.add_argument("--manifest", default=None, type=str, help="Optional checkpoints/manifest.json to verify cross-report SHA-256 provenance")
+    p_rep.add_argument("--strict", action="store_true", help="Fail if any canonical validation report JSON is missing or SHA-mismatched")
 
     return parser
 
@@ -109,6 +116,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.input,
             strength=args.strength,
             detail_preserve=args.detail,
+            structured_denoise=args.structured_denoise,
             output_path=args.output,
             tile_size=args.tile_size,
             overlap=args.overlap,
@@ -133,8 +141,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             payload["effective_cond"] = list(runner.last_effective_cond)
         if runner.last_guardrails:
             payload["guardrails"] = list(runner.last_guardrails)
+        cli_warnings: list[str] = []
         if runner.last_domain_check is not None and runner.last_domain_check.warnings:
-            payload["warnings"] = list(runner.last_domain_check.warnings)
+            cli_warnings.extend(runner.last_domain_check.warnings)
+        if args.structured_denoise > 0.0 and runner.cond_dim >= 3:
+            cli_warnings.append(
+                "structured_denoise > 0 is an aesthetic CMOS suppression mode and is NOT photometrically calibrated."
+            )
+        if cli_warnings:
+            payload["warnings"] = cli_warnings
         print(json.dumps(payload, indent=2))
         return 0
 
@@ -279,6 +294,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             output_markdown=args.output,
             output_json=args.json_output,
             require_all_suites=bool(args.strict),
+            manifest_path=args.manifest,
         )
         print(json.dumps({k: v for k, v in res.items() if k != "markdown"}, indent=2))
         return 0 if res["all_passed"] else 1

@@ -12,6 +12,7 @@ import numpy as np
 import torch
 
 from openastroai.export import benchmark_coreml_42mp, export_denoise_coreml
+from openastroai.export.manifest import compute_sha256
 from openastroai.models import AstroDenoiseConfig, AstroDenoiseNAFNet
 
 
@@ -23,6 +24,7 @@ def main() -> None:
     parser.add_argument("--overlap", type=int, default=32)
     parser.add_argument("--compute-units", type=str, default="ALL")
     parser.add_argument("--output", type=str, default="checkpoints/AstroDenoiseNAFNet_fp16.mlpackage")
+    parser.add_argument("--no-export", action="store_true", help="Benchmark existing --output .mlpackage without re-exporting")
     parser.add_argument("--report", type=str, default="reports/phase1_coreml_42mp.json")
     args = parser.parse_args()
 
@@ -38,22 +40,26 @@ def main() -> None:
         cfg = AstroDenoiseConfig.from_preset(args.preset, in_channels=1, asinh_scale=0.05)
         model = AstroDenoiseNAFNet(cfg).eval()
 
-    mlpath = export_denoise_coreml(
-        model,
-        args.output,
-        tile_size=args.tile_size,
-        channels=cfg.in_channels,
-        fp16=True,
-        compute_units=args.compute_units,
-    )
+    if args.no_export and Path(args.output).exists():
+        mlpath = Path(args.output)
+    else:
+        mlpath = export_denoise_coreml(
+            model,
+            args.output,
+            tile_size=args.tile_size,
+            channels=cfg.in_channels,
+            fp16=True,
+            compute_units=args.compute_units,
+        )
 
     # Parity check between PyTorch FP32 and CoreML FP16 on a realistic tile
     rng = np.random.default_rng(42)
     sample_tile = rng.uniform(0.02, 2.0, size=(1, cfg.in_channels, args.tile_size, args.tile_size)).astype(np.float32)
-    cond_np = np.array([[1.0, 0.5]], dtype=np.float32)
+    cond_dim = int(getattr(cfg, "cond_in_dim", 2))
+    cond_np = np.array([[1.0, 0.5] + ([0.0] * max(0, cond_dim - 2))], dtype=np.float32)
 
     with torch.no_grad():
-        pt_out = model(torch.from_numpy(sample_tile), denoise_strength=1.0, detail_preserve=0.5).numpy()
+        pt_out = model(torch.from_numpy(sample_tile), denoise_strength=1.0, detail_preserve=0.5, structured_denoise=0.0).numpy()
 
     cu_map = {
         "ALL": ct.ComputeUnit.ALL,
@@ -74,6 +80,7 @@ def main() -> None:
         channels=cfg.in_channels,
         compute_units=args.compute_units,
     )
+    bench["sha256"] = compute_sha256(mlpath)
     bench["n_params"] = model.count_parameters()
     bench["pytorch_vs_coreml_asinh_mae"] = round(asinh_mae, 6)
 

@@ -94,7 +94,15 @@ def benchmark_coreml_42mp(
     }
     mlmodel = ct.models.MLModel(str(mlpackage_path), compute_units=cu_map[compute_units.upper()])
 
-    cond = np.array([[denoise_strength, detail_preserve]], dtype=np.float32)
+    cond_dim = 2
+    for inp in mlmodel.get_spec().description.input:
+        if inp.name == "cond":
+            shape = list(inp.type.multiArrayType.shape)
+            if len(shape) >= 2 and int(shape[1]) > 0:
+                cond_dim = int(shape[1])
+            break
+    cond_vals = [denoise_strength, detail_preserve] + ([0.0] * max(0, cond_dim - 2))
+    cond = np.array([cond_vals[:cond_dim]], dtype=np.float32)
     dummy_tile = np.random.default_rng(0).uniform(0.01, 1.0, size=(1, channels, tile_size, tile_size)).astype(np.float32)
     # Warmup Neural Engine / GPU Metal shaders
     for _ in range(3):

@@ -52,6 +52,7 @@ def generate_scientific_report(
     output_json: str | Path | None = None,
     *,
     require_all_suites: bool = False,
+    manifest_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Aggregate Phase 1-4, real-sky injection, and RGB evaluation reports and verify every gate.
 
@@ -60,10 +61,16 @@ def generate_scientific_report(
     require_all_suites:
         When ``True``, missing canonical report JSONs emit explicit ``FAIL`` checks instead of
         being skipped, preventing partial/stale directories from reporting ``all_passed=True``.
+    manifest_path:
+        Optional path to ``checkpoints/manifest.json``. When supplied, every sub-report's recorded
+        model SHA-256 is cross-checked against the manifest's active artifact digests, failing
+        immediately if any stale report from an older checkpoint is present.
     """
     rdir = Path(reports_dir)
     checks: list[dict[str, Any]] = []
     provenance_rows: list[tuple[str, str, str]] = []
+    # (source_label, task, format_key, sha_or_none) for cross-report manifest verification
+    sha_bindings: list[tuple[str, str, str, str | None]] = []
 
     p1_eval = _load_json_if_exists(rdir / "phase1_denoise_eval.json")
     p1_cm = _load_json_if_exists(rdir / "phase1_coreml_42mp.json")
@@ -101,6 +108,10 @@ def generate_scientific_report(
                 )
 
     if p1_eval is not None:
+        p1_sha = p1_eval.get("checkpoint_sha256")
+        if p1_sha:
+            provenance_rows.append(("phase1_denoise_eval.json", str(p1_eval.get("device", "pytorch")), str(p1_sha)[:12]))
+        sha_bindings.append(("phase1_denoise_eval.json", "denoise", "pytorch", str(p1_sha) if p1_sha else None))
         s = p1_eval["suite"]
         gain = float(s["psnr_gain_asinh_db"])
         bias = float(s["cal_median_signed_phot_bias_pct"])
@@ -110,12 +121,20 @@ def generate_scientific_report(
         _add_check(checks, phase="Phase 1 (Denoise)", metric="cal_phot_r2", value=r2, threshold=">= 0.99", passed=r2 >= 0.99)
 
     if p1_cm is not None:
+        p1_cm_sha = p1_cm.get("sha256")
+        if p1_cm_sha:
+            provenance_rows.append(("phase1_coreml_42mp.json", "coreml_fp16", str(p1_cm_sha)[:12]))
+        sha_bindings.append(("phase1_coreml_42mp.json", "denoise", "coreml", str(p1_cm_sha) if p1_cm_sha else None))
         sec = float(p1_cm["end_to_end_tiled_sec"])
         mae = float(p1_cm["pytorch_vs_coreml_asinh_mae"])
         _add_check(checks, phase="Phase 1 (CoreML 42MP)", metric="end_to_end_tiled_sec", value=sec, threshold="<= 10.0 s", passed=sec <= 10.0)
         _add_check(checks, phase="Phase 1 (CoreML 42MP)", metric="pytorch_vs_coreml_asinh_mae", value=mae, threshold="< 1e-2", passed=mae < 1e-2)
 
     if p2_eval is not None:
+        p2_sha = p2_eval.get("checkpoint_sha256")
+        if p2_sha:
+            provenance_rows.append(("phase2_starsep_eval.json", str(p2_eval.get("device", "pytorch")), str(p2_sha)[:12]))
+        sha_bindings.append(("phase2_starsep_eval.json", "starsep", "pytorch", str(p2_sha) if p2_sha else None))
         s = p2_eval["suite"]
         t = p2_eval["tiling_60mp"]
         faint = float(s["faint_star_recall_pct"])
@@ -128,12 +147,18 @@ def generate_scientific_report(
         _add_check(checks, phase="Phase 2 (StarSep 60MP)", metric="seam_mean_abs_err", value=seam, threshold="< 1e-4", passed=seam < 1e-4)
 
     if p2_cm is not None:
+        p2_cm_sha = p2_cm.get("sha256")
+        if p2_cm_sha:
+            provenance_rows.append(("phase2_coreml.json", "coreml_fp16", str(p2_cm_sha)[:12]))
+        sha_bindings.append(("phase2_coreml.json", "starsep", "coreml", str(p2_cm_sha) if p2_cm_sha else None))
         mae = float(p2_cm["pytorch_vs_coreml_asinh_mae"])
         _add_check(checks, phase="Phase 2 (CoreML)", metric="pytorch_vs_coreml_asinh_mae", value=mae, threshold="< 1e-2", passed=mae < 1e-2)
 
     if p3_eval is not None:
-        if "checkpoint_sha256" in p3_eval:
-            provenance_rows.append(("phase3_deconv_eval.json", str(p3_eval.get("device", "pytorch")), str(p3_eval["checkpoint_sha256"])[:12]))
+        p3_sha = p3_eval.get("checkpoint_sha256")
+        if p3_sha:
+            provenance_rows.append(("phase3_deconv_eval.json", str(p3_eval.get("device", "pytorch")), str(p3_sha)[:12]))
+        sha_bindings.append(("phase3_deconv_eval.json", "deconv", "pytorch", str(p3_sha) if p3_sha else None))
         s = p3_eval["suite"]
         c = p3_eval["corner_coma"]
         t = p3_eval.get("tiling_60mp")
@@ -152,8 +177,10 @@ def generate_scientific_report(
             _add_check(checks, phase="Phase 3 (Deconv 60MP)", metric="seam_mean_abs_err", value=seam, threshold="< 1e-4", passed=seam < 1e-4)
 
     if p3_rgb_eval is not None:
-        if "checkpoint_sha256" in p3_rgb_eval:
-            provenance_rows.append(("phase3_deconv_rgb_eval.json", str(p3_rgb_eval.get("device", "pytorch")), str(p3_rgb_eval["checkpoint_sha256"])[:12]))
+        p3_rgb_sha = p3_rgb_eval.get("checkpoint_sha256")
+        if p3_rgb_sha:
+            provenance_rows.append(("phase3_deconv_rgb_eval.json", str(p3_rgb_eval.get("device", "pytorch")), str(p3_rgb_sha)[:12]))
+        sha_bindings.append(("phase3_deconv_rgb_eval.json", "deconv_rgb", "pytorch", str(p3_rgb_sha) if p3_rgb_sha else None))
         s = p3_rgb_eval["suite"]
         c = p3_rgb_eval["corner_coma"]
         fwhm = float(s["fwhm_shrinkage_pct"])
@@ -166,6 +193,10 @@ def generate_scientific_report(
         _add_check(checks, phase="Phase 3 (Deconv RGB+PSF)", metric="false_star_rate_pct", value=false_star, threshold="< 5.0% (RGB monitor)", passed=false_star < 5.0)
 
     if p3_cm is not None:
+        p3_cm_sha = p3_cm.get("sha256")
+        if p3_cm_sha:
+            provenance_rows.append(("phase3_coreml.json", "coreml_fp16", str(p3_cm_sha)[:12]))
+        sha_bindings.append(("phase3_coreml.json", "deconv", "coreml", str(p3_cm_sha) if p3_cm_sha else None))
         mae = float(p3_cm["pytorch_vs_coreml_asinh_mae"])
         _add_check(checks, phase="Phase 3 (CoreML)", metric="pytorch_vs_coreml_asinh_mae", value=mae, threshold="< 1e-2", passed=mae < 1e-2)
 
@@ -178,6 +209,7 @@ def generate_scientific_report(
         for task_name, entry in onnx_iter:
             if "sha256" in entry:
                 provenance_rows.append((f"onnx:{task_name}", "onnx", str(entry["sha256"])[:12]))
+                sha_bindings.append((f"phase4:onnx:{task_name}", task_name, "onnx", str(entry["sha256"])))
             chk_ok = bool(entry.get("onnx_checker_passed", False))
             _add_check(
                 checks,
@@ -202,6 +234,7 @@ def generate_scientific_report(
             for task_name, entry in cm_entries.items():
                 if "sha256" in entry:
                     provenance_rows.append((f"coreml:{task_name}", "coreml_fp16", str(entry["sha256"])[:12]))
+                    sha_bindings.append((f"phase4:coreml:{task_name}", task_name, "coreml", str(entry["sha256"])))
                 if "pytorch_vs_coreml_asinh_mae" in entry:
                     mae = float(entry["pytorch_vs_coreml_asinh_mae"])
                     _add_check(
@@ -215,8 +248,10 @@ def generate_scientific_report(
 
     if real_inj is not None:
         backend_ri = str(real_inj.get("backend", "unknown"))
+        fmt_ri = "coreml" if "coreml" in backend_ri else ("onnx" if "onnx" in backend_ri else "pytorch")
         for tk, digest in sorted(real_inj.get("model_sha256", {}).items()):
             provenance_rows.append((f"real_inj:{tk}", backend_ri, str(digest)[:12]))
+            sha_bindings.append((f"real_inj:{tk}", tk, fmt_ri, str(digest)))
         inj_sum = real_inj.get("injection", {}).get("summary", {})
         if inj_sum:
             den_bias = float(inj_sum["denoise_signed_flux_bias_pct"])
@@ -232,8 +267,10 @@ def generate_scientific_report(
 
     if rgb_bench is not None:
         backend_rgb = str(rgb_bench.get("backend", "unknown"))
+        fmt_rgb = "coreml" if "coreml" in backend_rgb else ("onnx" if "onnx" in backend_rgb else "pytorch")
         for tk, digest in sorted(rgb_bench.get("model_sha256", {}).items()):
             provenance_rows.append((f"rgb_bench:{tk}", backend_rgb, str(digest)[:12]))
+            sha_bindings.append((f"rgb_bench:{tk}", tk, fmt_rgb, str(digest)))
         m51 = rgb_bench.get("m51_true_zrg_no_adc", {})
         if "deconv_mono_linked" in m51:
             dm = m51["deconv_mono_linked"]
@@ -271,6 +308,46 @@ def generate_scientific_report(
             _add_check(checks, phase="RGB Native (StarSep RGB linked)", metric="m51_median_abs_color_err_mag", value=col, threshold="<= 0.100 mag", passed=rec_ok and col <= 0.100)
             _add_check(checks, phase="RGB Native (StarSep RGB linked)", metric="m51_interchannel_centroid_drift_px", value=drf, threshold="<= 0.055 px (v2.2 target <=0.035)", passed=rec_ok and drf <= 0.055)
             _add_check(checks, phase="RGB Native (StarSep RGB linked)", metric="m51_mean_neg_crater_gt_1s", value=cr_val, threshold="<= 0.010", passed=rec_ok and has_cr and float(cr_val) <= 0.010)
+
+    if manifest_path is not None:
+        m_path = Path(manifest_path)
+        manifest = _load_json_if_exists(m_path)
+        if manifest is None:
+            _add_check(
+                checks,
+                phase="Provenance (Manifest)",
+                metric="manifest_present",
+                value=False,
+                threshold="present",
+                passed=False,
+            )
+        else:
+            models_meta = manifest.get("models", {})
+            for src_label, task_key, fmt_key, got_sha in sha_bindings:
+                expected_sha = (
+                    models_meta.get(task_key, {}).get("artifacts", {}).get(fmt_key, {}).get("sha256")
+                )
+                if not expected_sha:
+                    continue
+                if got_sha is None:
+                    _add_check(
+                        checks,
+                        phase="Provenance (SHA Match)",
+                        metric=f"{src_label}",
+                        value="MISSING",
+                        threshold=f"== {str(expected_sha)[:12]}",
+                        passed=False,
+                    )
+                else:
+                    matched = str(got_sha).lower() == str(expected_sha).lower()
+                    _add_check(
+                        checks,
+                        phase="Provenance (SHA Match)",
+                        metric=f"{src_label}",
+                        value=str(got_sha)[:12],
+                        threshold=f"== {str(expected_sha)[:12]}",
+                        passed=matched,
+                    )
 
     all_passed = bool(checks) and all(c["passed"] for c in checks)
     summary: dict[str, Any] = {
