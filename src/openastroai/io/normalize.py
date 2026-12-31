@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 import struct
-from typing import Sequence
+from typing import Any, Sequence
 import zlib
 
 import numpy as np
@@ -21,6 +21,7 @@ class DomainCheckResult:
     dynamic_snr: float
     unique_value_count: int
     warnings: tuple[str, ...] = ()
+    structured_noise: Any = None
 
 
 @dataclass(frozen=True)
@@ -54,6 +55,10 @@ class PSFFieldEstimate:
     median_ellipticity: float
     corner_ellipticity: float
     n_stars_used: int
+    method: str = "poly2"
+    psf_std_map: np.ndarray | None = None
+    median_coma_skew: float = 0.0
+    gp_lengthscale: float | None = None
 
 
 def _clipped_stats(arr: np.ndarray, *, n_iter: int = 3, sigma_clip: float = 3.0) -> tuple[float, float]:
@@ -114,13 +119,23 @@ def estimate_sky_stats(
     return _clipped_stats(arr, n_iter=n_iter, sigma_clip=sigma_clip)
 
 
-def detect_input_domain(image: np.ndarray) -> DomainCheckResult:
-    """Diagnose whether an astro array looks pre-stretched, 8-bit quantized, or low-SNR."""
+def detect_input_domain(image: np.ndarray, *, check_structured_noise: bool = False) -> DomainCheckResult:
+    """Diagnose whether an astro array looks pre-stretched, 8-bit quantized, low-SNR, or has CMOS structured noise."""
     arr = np.asarray(image, dtype=np.float64)
     if arr.ndim == 2:
         frame = arr
     elif arr.ndim == 3:
-        frame = arr[0] if arr.shape[0] == 1 else np.mean(arr, axis=0)
+        active_chs = [arr[c] for c in range(arr.shape[0]) if np.isfinite(arr[c]).any()]
+        if not active_chs:
+            frame = arr[0]
+        elif len(active_chs) == 1:
+            frame = active_chs[0]
+        else:
+            filled_chs = [
+                np.where(np.isfinite(ch), ch, float(np.nanmedian(ch))) if not np.isfinite(ch).all() else ch
+                for ch in active_chs
+            ]
+            frame = np.mean(filled_chs, axis=0)
     else:
         raise ValueError(f"Expected 2D (H, W) or 3D (C, H, W) image, got shape {arr.shape}")
 
@@ -172,6 +187,13 @@ def detect_input_domain(image: np.ndarray) -> DomainCheckResult:
             f"Low dynamic SNR detected ({dynamic_snr:.1f} < 12.0); applying conservative noise and sharpening guardrails."
         )
 
+    struct_diag: Any = None
+    if check_structured_noise:
+        from openastroai.heuristics.noise_diagnostics import diagnose_structured_noise
+
+        struct_diag = diagnose_structured_noise(arr)
+        warn_list.extend(struct_diag.warnings)
+
     return DomainCheckResult(
         is_likely_stretched=is_likely_stretched,
         is_quantized_8bit=is_quantized_8bit,
@@ -179,6 +201,7 @@ def detect_input_domain(image: np.ndarray) -> DomainCheckResult:
         dynamic_snr=round(dynamic_snr, 3),
         unique_value_count=unique_count,
         warnings=tuple(warn_list),
+        structured_noise=struct_diag,
     )
 
 
@@ -467,20 +490,55 @@ def estimate_psf_field(
     *,
     snr_threshold: float = 10.0,
     max_stars: int = 128,
-    stamp_radius: int = 8,
+    stamp_radius: int | None = None,
     fwhm_norm_scale: float = 8.0,
+    method: str = "poly2",
+    n_inducing_grid: int = 5,
+    psf_encoding: str = "physical",
+    return_std: bool = True,
 ) -> PSFFieldEstimate:
     """Estimate a smooth spatially varying ``(3, H, W)`` PSF prior map ``[fwhm/8, e1, e2]``.
 
-    Fits a regularized 2nd-order 2D polynomial across isolated unsaturated stellar moments when at
-    least 10 stars are detected; otherwise falls back smoothly to a constant global median field.
-    Zero-torch NumPy/SciPy implementation suitable for Deconv v2.0 spatial PSF conditioning.
+    Supports ``method="poly2"`` (regularized 2nd-order polynomial, default; ``stamp_radius=8``) and
+    ``method="sparse_gp"`` (morphological isolated-star filter + fixed-grid heteroscedastic
+    Matérn-3/2 VFE Sparse GP with optional posterior uncertainty; ``stamp_radius=12``).
+    Zero-torch NumPy/SciPy implementation.
     """
+    method_norm = method.lower()
+    if method_norm == "sparse_gp":
+        from openastroai.heuristics.psf_sparse_gp import estimate_psf_field_sparse_gp
+
+        return estimate_psf_field_sparse_gp(
+            image,
+            snr_threshold=snr_threshold,
+            max_stars=max_stars,
+            stamp_radius=12 if stamp_radius is None else int(stamp_radius),
+            fwhm_norm_scale=fwhm_norm_scale,
+            n_inducing_grid=n_inducing_grid,
+            psf_encoding=psf_encoding,
+            return_std=return_std,
+        )
+    if method_norm != "poly2":
+        raise ValueError(f"Unsupported psf field method {method!r}; expected 'poly2' or 'sparse_gp'")
     from scipy.ndimage import maximum_filter
 
     arr = np.asarray(image, dtype=np.float64)
     if arr.ndim == 3:
-        arr = np.mean(arr, axis=0)
+        active_chs = [arr[c] for c in range(arr.shape[0]) if np.isfinite(arr[c]).any()]
+        if not active_chs:
+            h, w = arr.shape[1], arr.shape[2]
+            return PSFFieldEstimate(
+                psf_map=np.zeros((3, h, w), dtype=np.float32),
+                median_fwhm_px=0.0,
+                median_ellipticity=0.0,
+                corner_ellipticity=0.0,
+                n_stars_used=0,
+            )
+        filled_chs = [
+            np.where(np.isfinite(ch), ch, float(np.nanmedian(ch))) if not np.isfinite(ch).all() else ch
+            for ch in active_chs
+        ]
+        arr = filled_chs[0] if len(filled_chs) == 1 else np.mean(filled_chs, axis=0)
     if arr.ndim != 2:
         raise ValueError(f"Expected 2D or (C, H, W) image, got shape {arr.shape}")
 
@@ -490,7 +548,7 @@ def estimate_psf_field(
     if not np.any(finite):
         return PSFFieldEstimate(psf_map=zero_map, median_fwhm_px=0.0, median_ellipticity=0.0, corner_ellipticity=0.0, n_stars_used=0)
     clean = np.where(finite, arr, float(np.median(arr[finite])))
-    r = max(4, int(stamp_radius))
+    r = max(4, 8 if stamp_radius is None else int(stamp_radius))
     if h < 2 * r + 3 or w < 2 * r + 3:
         return PSFFieldEstimate(psf_map=zero_map, median_fwhm_px=0.0, median_ellipticity=0.0, corner_ellipticity=0.0, n_stars_used=0)
 

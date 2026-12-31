@@ -123,6 +123,7 @@ class AstroModelRunner:
         self.last_psf_source: str | None = None
         self.last_effective_cond: tuple[float, ...] | None = None
         self.last_guardrails: tuple[str, ...] = ()
+        self.last_bright_star_cleanup: Any = None
 
         self._torch_wrapper: torch.nn.Module | None = None
         self._torch_device: torch.device | None = None
@@ -306,6 +307,10 @@ class AstroModelRunner:
         domain_mode: str = "auto",
         rgb_mode: str = "independent",
         psf_map: np.ndarray | None = None,
+        psf_method: str = "poly2",
+        psf_encoding: str = "model",
+        bright_star_cleanup: bool | Any = False,
+        check_structured_noise: bool = False,
     ) -> np.ndarray | dict[str, np.ndarray]:
         """Process a float32 image of shape ``(H, W)`` or ``(C, H, W)`` with overlap tiling.
 
@@ -347,6 +352,7 @@ class AstroModelRunner:
         self.last_psf_source = None
         self.last_effective_cond = None
         self.last_guardrails = ()
+        self.last_bright_star_cleanup = None
         guardrails: list[str] = []
         eff_cond = None
         if self.cond_dim:
@@ -366,7 +372,10 @@ class AstroModelRunner:
             # Empty channels must not lower the SNR or dilute the domain
             # estimate of the channels that actually reach the model.
             frame = filled if active.all() else filled[active]
-            self.last_domain_check = detect_input_domain(frame if channels.size else arr_chw[0])
+            self.last_domain_check = detect_input_domain(
+                frame if channels.size else arr_chw[0],
+                check_structured_noise=check_structured_noise,
+            )
             if warn_domain:
                 for msg in self.last_domain_check.warnings:
                     warnings.warn(msg, UserWarning, stacklevel=2)
@@ -432,7 +441,12 @@ class AstroModelRunner:
                 psf_field_arr = np.ascontiguousarray(psf_map, dtype=np.float32)
                 self.last_psf_source = "external"
             else:
-                psf_est = estimate_psf_field(work_chw if active.all() else work_chw[active])
+                psf_est = estimate_psf_field(
+                    work_chw if active.all() else work_chw[active],
+                    method=psf_method,
+                    psf_encoding=psf_encoding,
+                    return_std=False,
+                )
                 self.last_psf_field = psf_est
                 self.last_psf_source = "auto"
                 psf_field_arr = psf_est.psf_map
@@ -490,6 +504,31 @@ class AstroModelRunner:
             for idx in channels:
                 restored[idx] = tiler.run(work_chw[idx : idx + 1])[0]
 
+        sl_before_bs_work: np.ndarray | None = None
+        if self.task == "starsep" and channels.size and bright_star_cleanup:
+            from .heuristics.bright_star_residual import (
+                BrightStarResidualConfig,
+                BrightStarResidualResult,
+                subtract_bright_star_residuals,
+            )
+
+            bs_cfg = (
+                bright_star_cleanup
+                if isinstance(bright_star_cleanup, BrightStarResidualConfig)
+                else BrightStarResidualConfig(enabled=True)
+            )
+            if bs_cfg.enabled:
+                sl_before_bs_work = restored.copy()
+                if active.all():
+                    bs_res = subtract_bright_star_residuals(work_chw, restored, config=bs_cfg)
+                    restored = bs_res.starless
+                else:
+                    bs_res = subtract_bright_star_residuals(work_chw[active], restored[active], config=bs_cfg)
+                    restored[active] = bs_res.starless
+                self.last_bright_star_cleanup = bs_res
+                if bs_res.n_halos_subtracted > 0 or bs_res.n_spikes_subtracted > 0:
+                    guardrails.append("bright_star_polar_cleanup")
+
         if norm_params is not None:
             restored = denormalize_linear_astro(restored, norm_params)
             restored[~active] = 0.0
@@ -504,6 +543,39 @@ class AstroModelRunner:
                         np.maximum(restored[idx], floor, out=restored[idx])
                         if "starsep_floor" not in guardrails:
                             guardrails.append("starsep_floor")
+                # Re-sync bright-star diagnostics to the actual post-denorm, post-floor output
+                if (
+                    sl_before_bs_work is not None
+                    and self.last_bright_star_cleanup is not None
+                    and (
+                        self.last_bright_star_cleanup.n_halos_subtracted > 0
+                        or self.last_bright_star_cleanup.n_spikes_subtracted > 0
+                    )
+                ):
+                    from .heuristics.bright_star_residual import BrightStarResidualResult
+
+                    sl_nn_denorm = denormalize_linear_astro(sl_before_bs_work, norm_params)
+                    sl_nn_denorm[~active] = 0.0
+                    for idx in channels:
+                        values = arr_chw[idx][finite[idx]]
+                        low = float(np.percentile(values, 0.1, method="higher"))
+                        if low >= 0.0:
+                            floor = np.float32(max(0.0, low - 2.0 * norm_params.sky_sigma_in[idx]))
+                            np.maximum(sl_nn_denorm[idx], floor, out=sl_nn_denorm[idx])
+                    actual_rem = np.where(finite, sl_nn_denorm - restored, np.float32(0.0)).astype(np.float32)
+                    sig_in = np.maximum(norm_params.sky_sigma_in, 1e-7)[:, None, None]
+                    actual_mask = np.abs(actual_rem) > (0.5 * sig_in)
+                    prev_bs = self.last_bright_star_cleanup
+                    self.last_bright_star_cleanup = BrightStarResidualResult(
+                        starless=restored[0] if was_2d else restored,
+                        residual_removed=actual_rem[0] if was_2d else actual_rem,
+                        subtraction_mask=actual_mask[0] if was_2d else actual_mask,
+                        n_bright_anchors=prev_bs.n_bright_anchors,
+                        n_halos_subtracted=prev_bs.n_halos_subtracted,
+                        n_spikes_subtracted=prev_bs.n_spikes_subtracted,
+                        anchor_centers_yx=prev_bs.anchor_centers_yx,
+                        elapsed_ms=prev_bs.elapsed_ms,
+                    )
             elif limit_deconv:
                 guardrails.append("deconv_bounds")
                 for idx in channels:
@@ -655,9 +727,21 @@ class AstroPipeline:
             entry += f" effective_cond=({cond})"
         if runner.last_psf_field is not None:
             psf = runner.last_psf_field
-            entry += f" psf_source={runner.last_psf_source or 'auto'} psf_stars={psf.n_stars_used} psf_fwhm={psf.median_fwhm_px:.2f}"
+            entry += (
+                f" psf_source={runner.last_psf_source or 'auto'} psf_method={psf.method} "
+                f"psf_stars={psf.n_stars_used} psf_fwhm={psf.median_fwhm_px:.2f}"
+            )
         elif runner.last_psf_source == "external":
             entry += " psf_source=external"
+        if runner.last_bright_star_cleanup is not None:
+            bs = runner.last_bright_star_cleanup
+            entry += (
+                f" bs_clean={bs.n_bright_anchors}/{bs.n_halos_subtracted}/{bs.n_spikes_subtracted}"
+            )
+        if runner.last_domain_check is not None and runner.last_domain_check.structured_noise is not None:
+            sn = runner.last_domain_check.structured_noise
+            sn_modes = ",".join(sn.detected_modes) or "none"
+            entry += f" struct_noise={sn_modes}({sn.status})"
         return entry + " guardrails=" + (",".join(runner.last_guardrails) or "none")
 
     def _resolve_rgb_runner(
@@ -791,6 +875,7 @@ class AstroPipeline:
         rgb_model_policy: str = "mono",
         use_rgb_model: bool | None = None,
         strict_policy: bool = False,
+        bright_star_cleanup: bool | Any = False,
     ) -> dict[str, Any]:
         """Separate stars and starless background with exact float32 reversibility.
 
@@ -817,6 +902,7 @@ class AstroPipeline:
             nan_policy=nan_policy,
             domain_mode=domain_mode,
             rgb_mode=rgb_mode,
+            bright_star_cleanup=bright_star_cleanup,
         )
         eff_policy = ("auto" if use_rgb_model else "mono") if use_rgb_model is not None else rgb_model_policy.lower()
         provenance = self._provenance(runner, normalize, domain_mode, nan_policy, rgb_mode, requested_policy=eff_policy)
@@ -848,6 +934,8 @@ class AstroPipeline:
         use_rgb_model: bool | None = None,
         strict_policy: bool = False,
         psf_map: np.ndarray | None = None,
+        psf_method: str = "poly2",
+        psf_encoding: str = "model",
     ) -> np.ndarray | AstroImage:
         """Run spatially adaptive PSF Deconv with decoupled aberration/star/nonstellar controls.
 
@@ -882,6 +970,8 @@ class AstroPipeline:
             domain_mode=domain_mode,
             rgb_mode=rgb_mode,
             psf_map=psf_map,
+            psf_method=psf_method,
+            psf_encoding=psf_encoding,
         )
         eff_policy = ("auto" if use_rgb_model else "mono") if use_rgb_model is not None else rgb_model_policy.lower()
         provenance = self._provenance(runner, normalize, domain_mode, nan_policy, rgb_mode, requested_policy=eff_policy)
