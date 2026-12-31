@@ -136,10 +136,9 @@ def main() -> None:
         device = torch.device("cpu")
         dev_name = "CPU"
     ckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
-    cfg_dict = dict(ckpt["config"])
-    for key in ("enc_blk_nums", "dec_blk_nums"):
-        cfg_dict[key] = tuple(cfg_dict[key])
-    cfg = AstroDeconvConfig(**cfg_dict)
+    from openastroai.models.blocks import config_from_dict
+
+    cfg = config_from_dict(AstroDeconvConfig, ckpt["config"])
 
     model = AstroDeconvNAFNet(cfg).to(device).eval()
     model.load_state_dict(ckpt["model_state_dict"])

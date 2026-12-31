@@ -9,7 +9,13 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .denoise_nafnet import LayerNorm2d, SimpleGate, asinh_stretch, asinh_unstretch
+from .blocks import (
+    LayerNorm2d,
+    SimpleGate,
+    asinh_stretch,
+    asinh_unstretch,
+    normalize_cond_scalar,
+)
 
 
 class LocalFiLMNAFBlock(nn.Module):
@@ -151,28 +157,6 @@ class CorrectOnlyAdapter(nn.Module):
         return self.shuffle(self.ending(x))
 
 
-class SpatialPSFFiLM(nn.Module):
-    """Zero-initialized spatially varying FiLM injector driven by downsampled local PSF maps."""
-
-    def __init__(self, psf_channels: int, feat_channels: int, cond_dim: int) -> None:
-        super().__init__()
-        mid = max(16, min(64, feat_channels // 4))
-        self.psf_enc = nn.Sequential(
-            nn.Conv2d(psf_channels, mid, kernel_size=1, bias=True),
-            nn.SiLU(),
-        )
-        self.cond_gate = nn.Linear(cond_dim, mid)
-        self.to_film = nn.Conv2d(mid, feat_channels * 2, kernel_size=1, bias=True)
-        nn.init.zeros_(self.to_film.weight)
-        nn.init.zeros_(self.to_film.bias)
-
-    def forward(self, x: torch.Tensor, psf_scaled: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
-        h = self.psf_enc(psf_scaled) + self.cond_gate(cond).unsqueeze(-1).unsqueeze(-1)
-        gb = self.to_film(F.silu(h))
-        scale, shift = gb.chunk(2, dim=1)
-        return x * (1.0 + scale) + shift
-
-
 @dataclass(frozen=True)
 class AstroDeconvConfig:
     """Configuration for :class:`AstroDeconvNAFNet`."""
@@ -185,7 +169,6 @@ class AstroDeconvConfig:
     cond_dim: int = 64
     asinh_scale: float = 0.05
     psf_prior_channels: int = 0
-    psf_multiscale: bool = False
     correct_only_adapter: bool = False
     preset: str = "base"
 
@@ -197,7 +180,6 @@ class AstroDeconvConfig:
         in_channels: int = 1,
         asinh_scale: float = 0.05,
         psf_prior_channels: int = 0,
-        psf_multiscale: bool = False,
         correct_only_adapter: bool = False,
     ) -> "AstroDeconvConfig":
         if preset == "base":
@@ -210,7 +192,6 @@ class AstroDeconvConfig:
                 cond_dim=64,
                 asinh_scale=asinh_scale,
                 psf_prior_channels=psf_prior_channels,
-                psf_multiscale=psf_multiscale,
                 correct_only_adapter=correct_only_adapter,
                 preset="base",
             )
@@ -224,7 +205,6 @@ class AstroDeconvConfig:
                 cond_dim=32,
                 asinh_scale=asinh_scale,
                 psf_prior_channels=psf_prior_channels,
-                psf_multiscale=psf_multiscale,
                 correct_only_adapter=correct_only_adapter,
                 preset="tiny",
             )
@@ -289,15 +269,6 @@ class AstroDeconvNAFNet(nn.Module):
         self.middle_blks = nn.ModuleList(
             [LocalFiLMNAFBlock(chan, cfg.cond_dim) for _ in range(cfg.middle_blk_num)]
         )
-        self.psf_multiscale = bool(cfg.psf_multiscale and self.psf_prior_channels > 0)
-        if self.psf_multiscale:
-            self.middle_psf_film: SpatialPSFFiLM | None = SpatialPSFFiLM(
-                self.psf_prior_channels, chan, cfg.cond_dim
-            )
-            self.dec_psf_films: nn.ModuleList | None = nn.ModuleList()
-        else:
-            self.middle_psf_film = None
-            self.dec_psf_films = None
 
         for num in cfg.dec_blk_nums:
             self.ups.append(
@@ -308,8 +279,6 @@ class AstroDeconvNAFNet(nn.Module):
             )
             chan //= 2
             self.decoders.append(nn.ModuleList([LocalFiLMNAFBlock(chan, cfg.cond_dim) for _ in range(num)]))
-            if self.dec_psf_films is not None:
-                self.dec_psf_films.append(SpatialPSFFiLM(self.psf_prior_channels, chan, cfg.cond_dim))
 
         self.correct_only_adapter: CorrectOnlyAdapter | None = (
             CorrectOnlyAdapter(
@@ -341,23 +310,14 @@ class AstroDeconvNAFNet(nn.Module):
             encs.append(x)
             x = down(x)
 
-        if self.middle_psf_film is not None and psf_pad is not None:
-            psf_mid = F.avg_pool2d(psf_pad, kernel_size=self.pad_multiple, stride=self.pad_multiple)
-            x = self.middle_psf_film(x, psf_mid, cond)
-
         for blk in self.middle_blks:
             x = blk(x, cond)
 
-        dec_scale = self.pad_multiple // 2
-        for idx_dec, (dec_blocks, up, enc_skip) in enumerate(zip(self.decoders, self.ups, reversed(encs))):
+        for dec_blocks, up, enc_skip in zip(self.decoders, self.ups, reversed(encs)):
             x = up(x)
             x = x + enc_skip
-            if self.dec_psf_films is not None and psf_pad is not None:
-                psf_dec = F.avg_pool2d(psf_pad, kernel_size=dec_scale, stride=dec_scale)
-                x = self.dec_psf_films[idx_dec](x, psf_dec, cond)
             for blk in dec_blocks:
                 x = blk(x, cond)
-            dec_scale //= 2
 
         return self.shuffle(self.ending(x))
 
@@ -403,20 +363,6 @@ class AstroDeconvNAFNet(nn.Module):
         y_out = y_in + alpha * delta
         return asinh_unstretch(y_out, self.asinh_scale)
 
-    def _normalize_cond(
-        self,
-        val: float | torch.Tensor,
-        batch_size: int,
-        device: torch.device,
-        dtype: torch.dtype,
-    ) -> torch.Tensor:
-        if isinstance(val, torch.Tensor):
-            t = val.to(device=device, dtype=dtype).reshape(-1)
-            if t.numel() == 1:
-                t = t.expand(batch_size)
-            return torch.clamp(t, 0.0, 1.0)
-        return torch.full((batch_size,), float(val), device=device, dtype=dtype).clamp_(0.0, 1.0)
-
     def forward(
         self,
         x: torch.Tensor,
@@ -429,12 +375,12 @@ class AstroDeconvNAFNet(nn.Module):
     ) -> torch.Tensor:
         """Deconvolve ``x`` with decoupled aberration correction, stellar, and non-stellar sharpening."""
         b = x.shape[0]
-        c_val = self._normalize_cond(correct_strength, b, x.device, x.dtype)
+        c_val = normalize_cond_scalar(correct_strength, b, x.device, x.dtype)
         if correct_only:
             s_star = torch.zeros((b,), device=x.device, dtype=x.dtype)
             s_non = torch.zeros((b,), device=x.device, dtype=x.dtype)
         else:
-            s_star = self._normalize_cond(sharpen_stars, b, x.device, x.dtype)
-            s_non = self._normalize_cond(sharpen_nonstellar, b, x.device, x.dtype)
+            s_star = normalize_cond_scalar(sharpen_stars, b, x.device, x.dtype)
+            s_non = normalize_cond_scalar(sharpen_nonstellar, b, x.device, x.dtype)
         cond_vec = torch.stack([c_val, s_star, s_non], dim=1)
         return self.forward_tensor(x, cond_vec, psf_map=psf_map)

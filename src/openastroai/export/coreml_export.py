@@ -17,13 +17,16 @@ from .onnx_export import TASK_SPECS, load_model_from_checkpoint, wrap_for_export
 from .tiling import TiledDenoiser
 
 
-class _CoreMLDenoiseWrapper(nn.Module):
-    def __init__(self, model: AstroDenoiseNAFNet) -> None:
-        super().__init__()
-        self.model = model
+def _resolve_compute_units(compute_units: str) -> Any:
+    import coremltools as ct
 
-    def forward(self, image: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
-        return self.model.forward_tensor(image, cond)
+    cu_map = {
+        "ALL": ct.ComputeUnit.ALL,
+        "CPU_AND_GPU": ct.ComputeUnit.CPU_AND_GPU,
+        "CPU_AND_NE": ct.ComputeUnit.CPU_AND_NE,
+        "CPU_ONLY": ct.ComputeUnit.CPU_ONLY,
+    }
+    return cu_map.get(compute_units.upper(), ct.ComputeUnit.ALL)
 
 
 def export_denoise_coreml(
@@ -36,39 +39,15 @@ def export_denoise_coreml(
     compute_units: str = "ALL",
 ) -> Path:
     """Trace and convert ``AstroDenoiseNAFNet`` to CoreML ``.mlpackage``."""
-    import coremltools as ct
-
-    out_path = Path(output_path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-
-    model_cpu = model.eval().cpu().float()
-    wrapper = _CoreMLDenoiseWrapper(model_cpu).eval()
-    ex_img = torch.randn(1, channels, tile_size, tile_size, dtype=torch.float32)
-    ex_cond = torch.tensor([[1.0, 0.5]], dtype=torch.float32)
-    traced = torch.jit.trace(wrapper, (ex_img, ex_cond))
-
-    cu_map = {
-        "ALL": ct.ComputeUnit.ALL,
-        "CPU_AND_GPU": ct.ComputeUnit.CPU_AND_GPU,
-        "CPU_AND_NE": ct.ComputeUnit.CPU_AND_NE,
-        "CPU_ONLY": ct.ComputeUnit.CPU_ONLY,
-    }
-    cu = cu_map.get(compute_units.upper(), ct.ComputeUnit.ALL)
-    precision = ct.precision.FLOAT16 if fp16 else ct.precision.FLOAT32
-
-    mlmodel = ct.convert(
-        traced,
-        inputs=[
-            ct.TensorType(name="image", shape=(1, channels, tile_size, tile_size), dtype=np.float32),
-            ct.TensorType(name="cond", shape=(1, 2), dtype=np.float32),
-        ],
-        outputs=[ct.TensorType(name="denoised", dtype=np.float32)],
-        compute_precision=precision,
-        compute_units=cu,
-        minimum_deployment_target=ct.target.macOS14,
+    _ = channels  # inferred from model.config.in_channels
+    return _convert_wrapper_to_coreml(
+        "denoise",
+        model,
+        output_path,
+        tile_size=tile_size,
+        fp16=fp16,
+        compute_units=compute_units,
     )
-    mlmodel.save(str(out_path))
-    return out_path
 
 
 def benchmark_coreml_42mp(
@@ -86,13 +65,7 @@ def benchmark_coreml_42mp(
     """Benchmark CoreML FP16 tiled inference over a 42MP (7952x5304) image on Apple Silicon."""
     import coremltools as ct
 
-    cu_map = {
-        "ALL": ct.ComputeUnit.ALL,
-        "CPU_AND_GPU": ct.ComputeUnit.CPU_AND_GPU,
-        "CPU_AND_NE": ct.ComputeUnit.CPU_AND_NE,
-        "CPU_ONLY": ct.ComputeUnit.CPU_ONLY,
-    }
-    mlmodel = ct.models.MLModel(str(mlpackage_path), compute_units=cu_map[compute_units.upper()])
+    mlmodel = ct.models.MLModel(str(mlpackage_path), compute_units=_resolve_compute_units(compute_units))
 
     cond_dim = 2
     for inp in mlmodel.get_spec().description.input:
@@ -193,14 +166,11 @@ def _convert_wrapper_to_coreml(
     else:
         trace_args = (ex_img,)
 
-    traced = torch.jit.trace(wrapper, trace_args)
-    cu_map = {
-        "ALL": ct.ComputeUnit.ALL,
-        "CPU_AND_GPU": ct.ComputeUnit.CPU_AND_GPU,
-        "CPU_AND_NE": ct.ComputeUnit.CPU_AND_NE,
-        "CPU_ONLY": ct.ComputeUnit.CPU_ONLY,
-    }
-    cu = cu_map.get(compute_units.upper(), ct.ComputeUnit.ALL)
+    if hasattr(torch.jit, "trace"):
+        traced: Any = torch.jit.trace(wrapper, trace_args)
+    else:
+        traced = torch.export.export(wrapper, trace_args).run_decompositions({})
+    cu = _resolve_compute_units(compute_units)
     precision = ct.precision.FLOAT16 if fp16 else ct.precision.FLOAT32
 
     mlmodel = ct.convert(
@@ -307,13 +277,7 @@ def export_coreml(
     }
 
     if verify:
-        cu_map = {
-            "ALL": ct.ComputeUnit.ALL,
-            "CPU_AND_GPU": ct.ComputeUnit.CPU_AND_GPU,
-            "CPU_AND_NE": ct.ComputeUnit.CPU_AND_NE,
-            "CPU_ONLY": ct.ComputeUnit.CPU_ONLY,
-        }
-        mlmodel = ct.models.MLModel(str(out_path), compute_units=cu_map.get(compute_units.upper(), ct.ComputeUnit.ALL))
+        mlmodel = ct.models.MLModel(str(out_path), compute_units=_resolve_compute_units(compute_units))
         wrapper = wrap_for_export(task_norm, model)
 
         rng = np.random.default_rng(7)

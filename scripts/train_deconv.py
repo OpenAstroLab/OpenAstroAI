@@ -14,8 +14,7 @@ import torch
 from openastroai.data import AstroDegradationConfig, OnlineAstroPairGenerator
 from openastroai.eval import evaluate_corner_coma_stress_test, evaluate_deconv_suite
 from openastroai.losses import DeconvCompositeLoss
-from openastroai.models import AstroDeconvConfig, AstroDeconvNAFNet, warm_start_state_dict
-from openastroai.models.denoise_nafnet import asinh_stretch
+from openastroai.models import AstroDeconvConfig, AstroDeconvNAFNet, asinh_stretch, warm_start_state_dict
 
 
 def update_ema(ema_model: AstroDeconvNAFNet, model: AstroDeconvNAFNet, decay: float) -> None:
@@ -31,7 +30,6 @@ def main() -> None:
     parser.add_argument("--preset", type=str, default="base", choices=("base", "tiny"))
     parser.add_argument("--channels", type=int, default=1, choices=(1, 3))
     parser.add_argument("--psf-prior-channels", type=int, default=0, choices=(0, 3))
-    parser.add_argument("--psf-multiscale", action="store_true")
     parser.add_argument("--correct-only-adapter", action="store_true")
     parser.add_argument("--freeze-base", action="store_true")
     parser.add_argument("--steps", type=int, default=8000)
@@ -70,7 +68,6 @@ def main() -> None:
         in_channels=args.channels,
         asinh_scale=0.05,
         psf_prior_channels=args.psf_prior_channels,
-        psf_multiscale=args.psf_multiscale,
         correct_only_adapter=args.correct_only_adapter,
     )
     model = AstroDeconvNAFNet(cfg_model).to(device)
@@ -99,12 +96,10 @@ def main() -> None:
 
     anchor_model: AstroDeconvNAFNet | None = None
     if args.anchor_ckpt is not None and args.w_anchor > 0.0:
+        from openastroai.models.blocks import config_from_dict
+
         a_ckpt = torch.load(args.anchor_ckpt, map_location=device, weights_only=False)
-        a_cfg_d = dict(a_ckpt["config"])
-        for k in ("enc_blk_nums", "dec_blk_nums"):
-            if k in a_cfg_d and not isinstance(a_cfg_d[k], tuple):
-                a_cfg_d[k] = tuple(a_cfg_d[k])
-        anchor_model = AstroDeconvNAFNet(AstroDeconvConfig(**a_cfg_d)).to(device)
+        anchor_model = AstroDeconvNAFNet(config_from_dict(AstroDeconvConfig, a_ckpt["config"])).to(device)
         anchor_model.load_state_dict(a_ckpt["model_state_dict"])
         anchor_model.eval()
         for p_a in anchor_model.parameters():
@@ -113,8 +108,10 @@ def main() -> None:
 
     teacher_model: AstroDeconvNAFNet | None = None
     if args.teacher_mono is not None and args.w_teacher_distill > 0.0 and args.channels == 3:
+        from openastroai.models.blocks import config_from_dict
+
         t_ckpt = torch.load(args.teacher_mono, map_location=device, weights_only=False)
-        t_cfg = AstroDeconvConfig(**t_ckpt["config"])
+        t_cfg = config_from_dict(AstroDeconvConfig, t_ckpt["config"])
         teacher_model = AstroDeconvNAFNet(t_cfg).to(device)
         teacher_model.load_state_dict(t_ckpt["model_state_dict"])
         teacher_model.eval()

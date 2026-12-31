@@ -8,7 +8,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .denoise_nafnet import LayerNorm2d, SimpleGate, asinh_stretch, asinh_unstretch
+from .blocks import LayerNorm2d, SimpleGate, asinh_stretch, asinh_unstretch
 
 
 class NAFBlock(nn.Module):

@@ -11,6 +11,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from openastroai.models.blocks import config_from_dict
 from openastroai.models import (
     AstroDeconvConfig,
     AstroDeconvNAFNet,
@@ -136,16 +137,13 @@ def load_model_from_checkpoint(
 
     ckpt = torch.load(str(checkpoint_path), map_location="cpu", weights_only=False)
     cfg_dict = dict(ckpt["config"])
-    for key in ("enc_blk_nums", "dec_blk_nums", "dec_starless_blk_nums", "dec_mask_blk_nums"):
-        if key in cfg_dict and not isinstance(cfg_dict[key], tuple):
-            cfg_dict[key] = tuple(cfg_dict[key])
 
     if base == "denoise":
-        model: nn.Module = AstroDenoiseNAFNet(AstroDenoiseConfig(**cfg_dict))
+        model: nn.Module = AstroDenoiseNAFNet(config_from_dict(AstroDenoiseConfig, cfg_dict))
     elif base == "starsep":
-        model = AstroStarSepNet(AstroStarSepConfig(**cfg_dict))
+        model = AstroStarSepNet(config_from_dict(AstroStarSepConfig, cfg_dict))
     else:
-        model = AstroDeconvNAFNet(AstroDeconvConfig(**cfg_dict))
+        model = AstroDeconvNAFNet(config_from_dict(AstroDeconvConfig, cfg_dict))
 
     model.load_state_dict(ckpt["model_state_dict"])
     model.to(device)

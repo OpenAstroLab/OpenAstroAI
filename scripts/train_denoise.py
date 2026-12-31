@@ -15,8 +15,7 @@ import torch
 from openastroai.data import AstroDegradationConfig, OnlineAstroPairGenerator
 from openastroai.eval import evaluate_denoise_suite
 from openastroai.losses import DenoiseCompositeLoss
-from openastroai.models import AstroDenoiseConfig, AstroDenoiseNAFNet, warm_start_state_dict
-from openastroai.models.denoise_nafnet import asinh_stretch
+from openastroai.models import AstroDenoiseConfig, AstroDenoiseNAFNet, asinh_stretch, warm_start_state_dict
 
 
 def update_ema(ema_model: AstroDenoiseNAFNet, model: AstroDenoiseNAFNet, decay: float) -> None:
@@ -31,9 +30,6 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Train Phase 1 AstroDenoiseNAFNet.")
     parser.add_argument("--preset", type=str, default="base", choices=("base", "tiny"))
     parser.add_argument("--cond-in-dim", type=int, default=2, choices=(2, 3))
-    parser.add_argument("--structured-bridge", action="store_true")
-    parser.add_argument("--structured-adapter", action="store_true")
-    parser.add_argument("--freeze-base", action="store_true")
     parser.add_argument("--structured-prob", type=float, default=0.45)
     parser.add_argument("--steps", type=int, default=8000)
     parser.add_argument("--batch-size", type=int, default=16)
@@ -66,8 +62,6 @@ def main() -> None:
         in_channels=1,
         asinh_scale=0.05,
         cond_in_dim=args.cond_in_dim,
-        structured_bridge=args.structured_bridge,
-        structured_adapter=args.structured_adapter,
     )
     model = AstroDenoiseNAFNet(cfg_model).to(device)
     ema_model = copy.deepcopy(model).eval()
@@ -77,16 +71,6 @@ def main() -> None:
         sd = warm_start_state_dict(ckpt["model_state_dict"], model)
         model.load_state_dict(sd)
         ema_model.load_state_dict(sd)
-
-    if args.freeze_base and args.structured_adapter:
-        trainable = 0
-        for name, p in model.named_parameters():
-            if name.startswith("structured_adapter."):
-                p.requires_grad_(True)
-                trainable += p.numel()
-            else:
-                p.requires_grad_(False)
-        print(f"Frozen base v2.1 U-Net; training structured_adapter only ({trainable:,} trainable params)")
 
     anchor_model: AstroDenoiseNAFNet | None = None
     if args.anchor_ckpt is not None and args.w_anchor > 0.0:
@@ -187,22 +171,14 @@ def main() -> None:
                 torch.where(u < 0.30, torch.zeros_like(u), 0.20 + 0.80 * torch.rand(args.batch_size, device=device)),
             )
             detail = torch.rand(args.batch_size, device=device)
-            if args.cond_in_dim >= 3:
-                if args.freeze_base and args.structured_adapter:
-                    # Base U-Net is frozen (bit-exact at s=0), so train adapter strictly with s_struct in [0.5, 1.0]
-                    # across both structured CMOS frames (75%) and clean safety frames (25%)
-                    u_s = torch.rand(args.batch_size, device=device)
-                    s_struct = torch.where(u_s < 0.65, torch.ones_like(u_s), 0.50 + 0.50 * torch.rand_like(u_s))
-                elif has_struct is not None:
-                    # Clean frames: 80% s_struct=0.0 (scientific linearity), 20% nonzero safety regularization
-                    # Structured CMOS frames: 50% s_struct=1.0, 50% U(0.65, 1.0)
-                    u_c = torch.rand(args.batch_size, device=device)
-                    s_clean = torch.where(u_c < 0.80, torch.zeros_like(u_c), 0.20 + 0.80 * torch.rand_like(u_c))
-                    u_s = torch.rand(args.batch_size, device=device)
-                    s_dirty = torch.where(u_s < 0.50, torch.ones_like(u_s), 0.65 + 0.35 * torch.rand_like(u_s))
-                    s_struct = torch.where(has_struct, s_dirty, s_clean)
-                else:
-                    s_struct = torch.zeros(args.batch_size, device=device)
+            if args.cond_in_dim >= 3 and has_struct is not None:
+                # Clean frames: 80% s_struct=0.0 (scientific linearity), 20% nonzero safety regularization
+                # Structured CMOS frames: 50% s_struct=1.0, 50% U(0.65, 1.0)
+                u_c = torch.rand(args.batch_size, device=device)
+                s_clean = torch.where(u_c < 0.80, torch.zeros_like(u_c), 0.20 + 0.80 * torch.rand_like(u_c))
+                u_s = torch.rand(args.batch_size, device=device)
+                s_dirty = torch.where(u_s < 0.50, torch.ones_like(u_s), 0.65 + 0.35 * torch.rand_like(u_s))
+                s_struct = torch.where(has_struct, s_dirty, s_clean)
             else:
                 s_struct = torch.zeros(args.batch_size, device=device)
 
@@ -255,7 +231,7 @@ def main() -> None:
         if step % args.eval_every == 0 or step == args.steps:
             ema_model.eval()
             val_gen._param_seed_counter = 777
-            eval_struct = 1.0 if (args.structured_adapter or args.freeze_base) else 0.0
+            eval_struct = 1.0 if args.cond_in_dim >= 3 else 0.0
 
             def _eval_fn(x_in: torch.Tensor) -> torch.Tensor:
                 with torch.no_grad():

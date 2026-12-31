@@ -1,23 +1,54 @@
-"""First-principles physics verification tests for ``openastroai.optics``."""
+"""Wave-optics PSF, pupil diffraction, Zernike, halos, and long diffraction spikes tests."""
 
 from __future__ import annotations
 
 import ast
+import importlib.util
+import json
 import math
-from pathlib import Path
-
 import numpy as np
-
-from openastroai.data import measure_psf_metrics
+import pytest
+import torch
+import warnings
+from openastroai import cli
+from openastroai.cli import main as cli_main
+from openastroai.data import AstroDegradationConfig, OnlineAstroPairGenerator, measure_psf_metrics
+from openastroai.data.clean_sources import ScientificPatchBank
+from openastroai.eval.report import generate_scientific_report
+from openastroai.export import build_release_manifest, export_coreml, export_onnx
+from openastroai.io import (
+    AstroImage,
+    denormalize_linear_astro,
+    detect_input_domain,
+    estimate_sky_stats,
+    normalize_linear_astro,
+    read_fits,
+    save_astro_image,
+    write_fits,
+)
+from openastroai.losses import StarSepCompositeLoss
+from openastroai.models import (
+    AstroDeconvConfig,
+    AstroDeconvNAFNet,
+    AstroDenoiseConfig,
+    AstroDenoiseNAFNet,
+    AstroStarSepConfig,
+    AstroStarSepNet,
+    warm_start_state_dict,
+)
 from openastroai.optics import (
     PupilConfig,
     WaveOpticsPSFConfig,
     WaveOpticsPSFGenerator,
     ZernikeBasis,
     apply_bright_star_halos,
+    apply_long_diffraction_spikes,
     build_pupil_amplitude,
 )
-
+from openastroai.optics.halos import apply_bright_star_halos
+from openastroai.optics.pupil import PupilConfig, build_pupil_amplitude
+from openastroai.runtime import AstroModelRunner, AstroPipeline
+from pathlib import Path
 
 def test_optics_has_zero_torch_dependency() -> None:
     optics_dir = Path(__file__).resolve().parents[1] / "src" / "openastroai" / "optics"
@@ -170,3 +201,162 @@ def test_bright_star_halos_preserve_faint_stars() -> None:
     assert out[0, 16, 22] > 1e-4
     # Faint star far from bright star is strictly unchanged
     assert math.isclose(float(out[0, 50, 50]), 1.0, rel_tol=0.0, abs_tol=1e-7)
+
+
+def test_bright_star_halos_no_wraparound():
+    from openastroai.optics.halos import apply_bright_star_halos
+
+    src = np.zeros((1, 64, 64), dtype=np.float32)
+    src[0, 2, 2] = 10.0
+    out = apply_bright_star_halos(src, halo_strength=0.2, halo_radius_px=8.0, flux_threshold=2.0, xp=np, dtype="float32")
+    assert out.shape == src.shape and out.dtype == np.float32
+    near_peak = float(np.max(out[0, :12, :12] - src[0, :12, :12]))
+    opp_peak = float(np.max(np.abs(out[0, -6:, -6:] - src[0, -6:, -6:])))
+    assert near_peak > 1e-4
+    assert (opp_peak / near_peak) < 1e-6
+
+
+def test_pupil_curved_vanes_and_rasa_cable():
+    base = build_pupil_amplitude(
+        PupilConfig(grid_size=64, obstruction_ratio=0.32, n_vanes=4, vane_width_frac=0.04, vane_angle_rad=0.0),
+        backend="numpy",
+    )
+    curved = build_pupil_amplitude(
+        PupilConfig(
+            grid_size=64,
+            obstruction_ratio=0.32,
+            n_vanes=4,
+            vane_width_frac=0.04,
+            vane_angle_rad=0.0,
+            vane_curvature=0.25,
+        ),
+        backend="numpy",
+    )
+    assert curved.shape == (64, 64)
+    assert float(np.max(np.abs(curved - base))) > 0.5
+    # Straight 4-vane cross at angle=0 is symmetric across x=0 and y=0; curvature breaks reflection symmetry
+    assert float(np.mean(np.abs(curved - curved[::-1, :]))) > 1e-3
+
+    # RASA/HyperStar curved cable routing on 0-vane obstructed aperture breaks quadrant symmetry
+    rasa_base = build_pupil_amplitude(
+        PupilConfig(grid_size=64, obstruction_ratio=0.38, n_vanes=0, curved_cable_frac=0.0),
+        backend="numpy",
+    )
+    rasa_cable = build_pupil_amplitude(
+        PupilConfig(grid_size=64, obstruction_ratio=0.38, n_vanes=0, curved_cable_frac=0.08),
+        backend="numpy",
+    )
+    assert float(np.sum(rasa_base) - np.sum(rasa_cable)) > 5.0
+    # Left half (x < 0) should remain untouched while right half (x >= 0) carries the cable arc
+    np.testing.assert_allclose(rasa_cable[:, :30], rasa_base[:, :30], atol=1e-6)
+    assert float(np.mean(np.abs(rasa_cable[:, 34:] - rasa_base[:, 34:]))) > 1e-3
+
+
+def test_halos_eccentric_shift_and_secondary_ring_no_wraparound():
+    src = np.zeros((1, 96, 96), dtype=np.float32)
+    src[0, 48, 48] = 20.0
+
+    centered = apply_bright_star_halos(
+        src, halo_strength=0.25, halo_radius_px=10.0, flux_threshold=2.0, xp=np, dtype="float32"
+    )
+    eccentric = apply_bright_star_halos(
+        src,
+        halo_strength=0.25,
+        halo_radius_px=10.0,
+        flux_threshold=2.0,
+        eccentric_shift_yx=(5.0, -4.0),
+        xp=np,
+        dtype="float32",
+    )
+    with_sec = apply_bright_star_halos(
+        src,
+        halo_strength=0.25,
+        halo_radius_px=10.0,
+        flux_threshold=2.0,
+        secondary_ring_strength=0.4,
+        xp=np,
+        dtype="float32",
+    )
+
+    h_c = np.maximum(centered[0] - src[0], 0.0)
+    h_e = np.maximum(eccentric[0] - src[0], 0.0)
+    h_s = np.maximum(with_sec[0] - src[0], 0.0)
+    yy, xx = np.mgrid[0:96, 0:96]
+    cy_c = float(np.sum(yy * h_c) / np.sum(h_c))
+    cx_c = float(np.sum(xx * h_c) / np.sum(h_c))
+    cy_e = float(np.sum(yy * h_e) / np.sum(h_e))
+    cx_e = float(np.sum(xx * h_e) / np.sum(h_e))
+    assert (cy_e - cy_c) > 2.5
+    assert (cx_e - cx_c) < -2.0
+
+    # Secondary ring at r ~= 1.85 * 10 = 18.5 px boosts outer annulus energy relative to centered single ring
+    rr = np.hypot(yy - 48.0, xx - 48.0)
+    outer_ring = (rr >= 16.0) & (rr <= 21.0)
+    assert float(np.mean(h_s[outer_ring])) > float(np.mean(h_c[outer_ring])) * 1.4
+
+    # Edge star with eccentric shift + secondary ring must still have zero circular wraparound
+    edge = np.zeros((1, 96, 96), dtype=np.float32)
+    edge[0, 3, 3] = 20.0
+    out_edge = apply_bright_star_halos(
+        edge,
+        halo_strength=0.25,
+        halo_radius_px=10.0,
+        flux_threshold=2.0,
+        eccentric_shift_yx=(4.0, 4.0),
+        secondary_ring_strength=0.35,
+        xp=np,
+        dtype="float32",
+    )
+    near_peak = float(np.max(out_edge[0, :24, :24] - edge[0, :24, :24]))
+    opp_peak = float(np.max(np.abs(out_edge[0, -10:, -10:] - edge[0, -10:, -10:])))
+    assert near_peak > 1e-4
+    assert (opp_peak / near_peak) < 1e-6
+
+
+def test_apply_long_diffraction_spikes_extends_beyond_core() -> None:
+    canvas = np.zeros((1, 160, 160), dtype=np.float32)
+    canvas[0, 80, 80] = 12.0
+    out = apply_long_diffraction_spikes(
+        canvas,
+        spike_strength=0.45,
+        spike_length_px=60.0,
+        angle_rad=0.0,
+        n_vanes=4,
+        flux_threshold=1.5,
+        xp=np,
+        dtype="float32",
+    )
+    assert out.shape == canvas.shape
+    # Long spikes must deposit positive flux well beyond 33x33 PSF radius (e.g., r = 35 px)
+    assert float(out[0, 80, 80 + 35]) > 1e-4
+    assert float(out[0, 80 + 35, 80]) > 1e-4
+    # Off-axis diagonal far from 0/90 deg vanes stays ~0
+    assert float(out[0, 80 + 35, 80 + 35]) < 1e-6
+
+
+def test_v30_surface_brightness_wide_ring_and_long_spike_visibility() -> None:
+    canvas = np.zeros((1, 256, 256), dtype=np.float32)
+    canvas[0, 128, 128] = 8.0
+    ring_out = apply_bright_star_halos(
+        canvas,
+        halo_strength=np.array([0.08], dtype=np.float32),
+        halo_radius_px=np.array([56.0], dtype=np.float32),
+        flux_threshold=2.0,
+        surface_brightness_mode=True,
+        xp=np,
+        dtype="float32",
+    )
+    assert float(ring_out[0, 128, 184]) > 0.02
+
+    spike_out = apply_long_diffraction_spikes(
+        canvas,
+        spike_strength=np.array([0.25], dtype=np.float32),
+        spike_length_px=np.array([90.0], dtype=np.float32),
+        angle_rad=np.array([0.0], dtype=np.float32),
+        n_vanes=4,
+        flux_threshold=2.0,
+        surface_brightness_mode=True,
+        xp=np,
+        dtype="float32",
+    )
+    assert float(spike_out[0, 128, 178]) > 0.03

@@ -7,13 +7,9 @@ from typing import Mapping
 import torch
 import torch.nn as nn
 
+from .blocks import LayerNorm2d, SimpleGate, asinh_stretch, asinh_unstretch
 from .deconv_net import AstroDeconvConfig, AstroDeconvNAFNet
-from .denoise_nafnet import (
-    AstroDenoiseConfig,
-    AstroDenoiseNAFNet,
-    asinh_stretch,
-    asinh_unstretch,
-)
+from .denoise_nafnet import AstroDenoiseConfig, AstroDenoiseNAFNet
 from .starsep_net import AstroStarSepConfig, AstroStarSepNet
 
 

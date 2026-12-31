@@ -1,22 +1,33 @@
-"""Phase 4 unit and integration tests: FITS I/O, ONNX export, local SDK, manifest, and CLI."""
+"""FITS I/O, ONNX/CoreML export, manifest SHA verification, AstroPipeline, and CLI E2E tests."""
 
 from __future__ import annotations
 
-from dataclasses import asdict
 import json
-from pathlib import Path
-
 import numpy as np
 import onnxruntime as ort
 import pytest
 import torch
-
+from dataclasses import asdict
 from openastroai.cli import main as cli_main
-from openastroai.eval import generate_scientific_report
+from openastroai.data import AstroDegradationConfig, OnlineAstroPairGenerator
+from openastroai.eval import (
+    evaluate_corner_coma_stress_test,
+    evaluate_deconv_suite,
+    generate_scientific_report,
+)
 from openastroai.export import build_release_manifest, export_onnx, wrap_for_export
 from openastroai.export.manifest import _CANONICAL_FILES
-from openastroai.io import AstroImage, load_astro_image, read_fits, save_astro_image, write_fits
+from openastroai.io import (
+    AstroImage,
+    PSFFieldEstimate,
+    estimate_psf_field,
+    load_astro_image,
+    read_fits,
+    save_astro_image,
+    write_fits,
+)
 from openastroai.io.fits_io import _format_card_kv
+from openastroai.losses import DeconvCompositeLoss, StarSepCompositeLoss
 from openastroai.models import (
     AstroDeconvConfig,
     AstroDeconvNAFNet,
@@ -24,9 +35,10 @@ from openastroai.models import (
     AstroDenoiseNAFNet,
     AstroStarSepConfig,
     AstroStarSepNet,
+    inflate_mono_to_rgb_state_dict,
 )
-from openastroai.runtime import AstroPipeline
-
+from openastroai.runtime import AstroModelRunner, AstroPipeline
+from pathlib import Path
 
 def _save_tiny_checkpoints(ckpt_dir: Path) -> dict[str, Path]:
     ckpt_dir.mkdir(parents=True, exist_ok=True)
@@ -259,3 +271,77 @@ def test_cli_end_to_end_fits_and_report(tmp_path: Path) -> None:
     assert rep_md.exists() and "PASS" in rep_md.read_text(encoding="utf-8")
     summary = generate_scientific_report(rep_dir)
     assert summary["all_passed"] is True
+
+
+def test_native_rgb_onnx_export_and_pipeline_auto_routing(tmp_path: Path):
+    sep_rgb_cfg = AstroStarSepConfig.from_preset("tiny", in_channels=3)
+    dec_rgb_cfg = AstroDeconvConfig.from_preset("tiny", in_channels=3, psf_prior_channels=3)
+    sep_mono_cfg = AstroStarSepConfig.from_preset("tiny", in_channels=1)
+
+    sep_rgb_pt = tmp_path / "starsep_rgb_v2.pt"
+    dec_rgb_pt = tmp_path / "deconv_rgb_psf_v2.pt"
+    sep_mono_pt = tmp_path / "starsep_nafnet_phase2.pt"
+
+    torch.save({"config": sep_rgb_cfg.__dict__, "model_state_dict": AstroStarSepNet(sep_rgb_cfg).eval().state_dict()}, sep_rgb_pt)
+    torch.save({"config": dec_rgb_cfg.__dict__, "model_state_dict": AstroDeconvNAFNet(dec_rgb_cfg).eval().state_dict()}, dec_rgb_pt)
+    torch.save({"config": sep_mono_cfg.__dict__, "model_state_dict": AstroStarSepNet(sep_mono_cfg).eval().state_dict()}, sep_mono_pt)
+
+    # Export both RGB models to ONNX with parity verification
+    sep_rep = export_onnx("starsep_rgb", sep_rgb_pt, tmp_path / "AstroStarSepRGB_fp32.onnx", tile_size=64, verify=True)
+    dec_rep = export_onnx("deconv_rgb", dec_rgb_pt, tmp_path / "AstroDeconvRGB_fp32.onnx", tile_size=64, verify=True)
+    assert sep_rep["in_channels"] == 3 and sep_rep["onnxruntime_verified"]
+    assert dec_rep["in_channels"] == 3 and dec_rep["psf_prior_channels"] == 3 and dec_rep["onnxruntime_verified"]
+
+    # Verify AstroModelRunner auto-detects in_channels=3 & psf_prior_channels=3 from ONNX
+    r_sep = AstroModelRunner("starsep_rgb", tmp_path / "AstroStarSepRGB_fp32.onnx", backend="onnx")
+    r_dec = AstroModelRunner("deconv_rgb", tmp_path / "AstroDeconvRGB_fp32.onnx", backend="onnx")
+    assert r_sep.in_channels == 3 and r_sep.psf_prior_channels == 0
+    assert r_dec.in_channels == 3 and r_dec.psf_prior_channels == 3
+
+    rng = np.random.default_rng(204)
+    rgb_img = rng.normal(1000.0, 10.0, (3, 80, 80)).astype(np.float32)
+    rgb_img[:, 40, 40] += np.array([500.0, 800.0, 1200.0], dtype=np.float32)
+
+    pipe = AstroPipeline(
+        starsep_model=sep_mono_pt,
+        starsep_rgb_model=tmp_path / "AstroStarSepRGB_fp32.onnx",
+        deconv_rgb_model=tmp_path / "AstroDeconvRGB_fp32.onnx",
+        backend="auto",
+    )
+    # Default policy ("mono") routes StarSep to mono when mono model is loaded
+    sep_mono_out = pipe.starsep(rgb_img, tile_size=64, overlap=16)
+    np.testing.assert_array_equal(sep_mono_out["starless"] + sep_mono_out["stars"], rgb_img)
+    assert "native_rgb_joint" not in pipe.get_runner("starsep").last_guardrails
+
+    # Explicit native policy routes to 3-channel joint RGB StarSep
+    sep_out = pipe.starsep(rgb_img, tile_size=64, overlap=16, rgb_mode="linked", rgb_model_policy="native")
+    np.testing.assert_array_equal(sep_out["starless"] + sep_out["stars"], rgb_img)
+    assert "native_rgb_joint" in pipe.get_runner("starsep_rgb").last_guardrails
+
+    # When only deconv_rgb is loaded, mono policy safely falls back to deconv_rgb
+    dec_out = pipe.deconv(rgb_img, tile_size=64, overlap=24, guard_margin=8, rgb_mode="linked")
+    assert dec_out.shape == rgb_img.shape and np.isfinite(dec_out).all()
+    assert "native_rgb_joint" in pipe.get_runner("deconv_rgb").last_guardrails
+    assert "spatial_psf_prior" in pipe.get_runner("deconv_rgb").last_guardrails
+
+
+def test_manifest_inspects_real_psf_map_inputs_and_detects_mismatch(tmp_path: Path):
+    cfg = AstroDeconvConfig.from_preset("tiny", in_channels=1, psf_prior_channels=3)
+    pt_path = tmp_path / "deconv_nafnet_phase3.pt"
+    onnx_path = tmp_path / "AstroDeconvNAFNet_fp32.onnx"
+    torch.save({"config": cfg.__dict__, "model_state_dict": AstroDeconvNAFNet(cfg).eval().state_dict()}, pt_path)
+    export_onnx("deconv", pt_path, onnx_path, tile_size=64, verify=True)
+
+    manifest = build_release_manifest(tmp_path)
+    dec_m = manifest["models"]["deconv"]
+    assert dec_m["inputs"] == ["image", "cond_vec", "psf_map"]
+    assert dec_m["in_channels"] == 1
+    assert dec_m["psf_prior_channels"] == 3
+    assert dec_m["artifacts"]["onnx"]["inputs"] == ["image", "cond_vec", "psf_map"]
+    assert dec_m["artifacts"]["pytorch"]["inputs"] == ["image", "cond_vec", "psf_map"]
+
+    # Overwrite .pt with a 0-PSF checkpoint while keeping 3-PSF ONNX -> manifest must reject mismatch
+    cfg_old = AstroDeconvConfig.from_preset("tiny", in_channels=1, psf_prior_channels=0)
+    torch.save({"config": cfg_old.__dict__, "model_state_dict": AstroDeconvNAFNet(cfg_old).eval().state_dict()}, pt_path)
+    with pytest.raises(ValueError, match="Signature mismatch"):
+        build_release_manifest(tmp_path)
